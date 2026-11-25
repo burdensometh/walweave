@@ -1,0 +1,16 @@
+[package]
+name = "walweave"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "walweave"
+path = "src/lib.rs"
+
+[[bin]]
+name = "walweave"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
