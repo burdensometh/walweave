@@ -59,9 +59,9 @@ pub fn audit_store(path: impl AsRef<Path>, options: AuditOptions) -> Result<Audi
     Ok(result)
 }
 
-fn acquire_reader_lock(root: &Path) -> Result<File> {
+pub(crate) fn acquire_reader_lock(root: &Path) -> Result<File> {
     let lock_path = root.join("LOCK");
     let lock = OpenOptions::new().read(true).open(lock_path)?;
-    lock.try_lock_shared().map_err(|error| Error::Busy(format!("offline audit needs an idle store: {error}")))?;
+    lock.try_lock_shared().map_err(|error| Error::Busy(format!("offline operation needs an idle store: {error}")))?;
     Ok(lock)
 }

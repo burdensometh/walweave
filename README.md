@@ -62,16 +62,35 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 
 ## Offline operations
 
-Stop the writer before using `audit`, `trace`, or `backup`. These commands take a shared directory lock and open store data read-only.
+Stop the writer before using `audit`, `trace`, `salvage`, or `backup`. These commands take a shared directory lock and open store data read-only.
 
 ```sh
 "$ww" audit --db store-work/db --journal-frames 8 --output tsv
 "$ww" trace --db store-work/db 61 --limit 60
+"$ww" salvage --db store-work/db --all
+"$ww" salvage --db store-work/db --key 61 --output tsv
 "$ww" backup --db store-work/db --archive store-work/database.wwb
 "$ww" restore --archive store-work/database.wwb --db store-work/restored
 ```
 
 Audit compares on-disk files with the reconstructed index and reports read ownership, unindexed physical records, retained files, and incomplete tails. Its exit code is nonzero for invalid findings. Trace lists the immutable run and journal uses of one key and whether each stored reference is still authoritative, historical, or invalid. Backups contain the current catalog, its runs, the journal and value files. Restore validates the archive and its staged database before moving the staged directory into a fresh destination. Use an archive outside the database directory and a destination parent managed by the store operator.
+
+### Salvage: reading a store with a damaged value record
+
+Operational startup verifies every committed reference and refuses to open when even one value frame is damaged, by design. `salvage` is the explicit read-only data extraction entry point for that situation. It reconstructs the same logical index (catalog runs plus journal replay) but never aborts on a single bad value: each key is probed independently and one unreadable record does not stop the remaining keys.
+
+Salvage opens every file read-only, takes the shared directory lock, never truncates a journal tail, and creates, removes or rewrites no file. A torn journal tail is therefore left exactly where it is. Reconstructing the logical index still needs sound catalog and journal metadata; corruption there rejects the salvage open just as it does for `audit`.
+
+- `salvage --db DIR --key KEY_HEX` reports one key. `salvage --db DIR --all` scans every key in byte order, tombstones included, and prints aggregate counts. `--output text` (default) or `tsv` selects the wire style.
+- Each entry carries a status, the committed version and physical reference (`segment:offset:size:checksum`), and for healthy keys the verified payload bytes.
+- Physical failures stay classified so a missing file is never confused with an identity problem:
+  - `healthy` — frame checksum, owner key, version and payload size all match the committed reference;
+  - `deleted` — the newest committed version is a tombstone;
+  - `absent` — the key has no committed version;
+  - `missing-file` — the segment file named by the reference does not exist;
+  - `identity-mismatch` — a frame exists and its checksum validates, but its owner, version or size disagrees with the committed reference;
+  - `unreadable` — the segment header, frame truncation, frame checksum or record encoding prevents decoding.
+- Salvage exits successfully as long as the store metadata opens; damaged value records are reported as classified entries, not as process failures. The regular `serve` open path is unchanged and still rejects a store whose committed references do not all verify.
 
 ## Crash rehearsal and testing
 

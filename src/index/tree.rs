@@ -160,6 +160,21 @@ impl Index {
         })
     }
 
+    /// The newest retained version of every key in byte order, tombstones
+    /// included. Used by read-only salvage, which must report deletions.
+    pub(crate) fn latest_rows(&self) -> impl Iterator<Item = Row> + '_ {
+        self.keys.iter().map(|(key, versions)| {
+            let (&sequence, &reference) = versions
+                .iter()
+                .next_back()
+                .expect("every tracked key keeps at least one version");
+            Row {
+                key: key.clone(),
+                version: Version { sequence, reference },
+            }
+        })
+    }
+
     pub(crate) fn dirty_rows(&self) -> impl Iterator<Item = Row> + '_ {
         self.dirty.iter().map(|identity| Row {
             key: identity.key.clone(),

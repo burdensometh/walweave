@@ -7,6 +7,7 @@ use walweave::recovery::{AuditOptions, Boundary, Options, StopAt};
 use walweave::{Error, Result};
 
 use super::offline::{self, Output};
+use super::salvage::{self, SalvageOutput};
 
 pub(super) const HELP: &str = concat!(
     "walweave serve --db DIR --socket PATH [--segment-bytes N] [--workers N] [--idle-seconds N] [--stop-at PHASE]\n",
@@ -17,6 +18,7 @@ pub(super) const HELP: &str = concat!(
     "walweave batch-file --socket PATH MANIFEST_PATH\n",
     "walweave audit --db DIR [--max-findings N] [--journal-frames N] [--output text|tsv]\n",
     "walweave trace --db DIR KEY_HEX [--limit N]\n",
+    "walweave salvage --db DIR (--key KEY_HEX | --all) [--output text|tsv]\n",
     "walweave backup --db DIR --archive FILE\n",
     "walweave restore --archive FILE --db DIR\n",
     "walweave boundaries\n",
@@ -26,6 +28,7 @@ pub(super) enum Action {
     Serve(ServerSettings),
     Client(ClientSettings),
     Offline(offline::Action),
+    Salvage(salvage::SalvageAction),
     Trace { db: PathBuf, key: String, limit: usize },
     Boundaries,
     Help,
@@ -124,6 +127,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> 
         }
         "audit" => Action::Offline(parse_audit(&mut args)?),
         "trace" => parse_trace(&mut args)?,
+        "salvage" => Action::Salvage(parse_salvage(&mut args)?),
         "backup" | "restore" => Action::Offline(parse_archive(&mut args, &command)?),
         "boundaries" => Action::Boundaries,
         _ => return Err(Error::invalid(format!("unknown command {command}; see --help"))),
@@ -257,4 +261,33 @@ fn parse_trace(args: &mut Arguments) -> Result<Action> {
         100
     };
     Ok(Action::Trace { db, key, limit })
+}
+
+fn parse_salvage(args: &mut Arguments) -> Result<salvage::SalvageAction> {
+    let mut db = None;
+    let mut key = None;
+    let mut all = false;
+    let mut output = SalvageOutput::default();
+    let mut seen = BTreeSet::new();
+    while args.values.peek().is_some() {
+        let flag = args.text("salvage option")?;
+        if !seen.insert(flag.clone()) {
+            return Err(Error::invalid(format!("duplicate salvage option {flag}")));
+        }
+        match flag.as_str() {
+            "--db" => db = Some(args.path("data directory")?),
+            "--key" => key = Some(args.text("hex key")?),
+            "--all" => all = true,
+            "--output" => output = SalvageOutput::parse(&args.text("output style")?)?,
+            _ => return Err(Error::invalid(format!("unknown salvage option {flag}"))),
+        }
+    }
+    let db = db.ok_or_else(|| Error::invalid("salvage requires --db"))?;
+    match (key, all) {
+        (Some(_), true) | (None, false) => {
+            Err(Error::invalid("salvage needs exactly one of --key KEY_HEX or --all"))
+        }
+        (Some(key), false) => Ok(salvage::SalvageAction::Key { root: db, key, output }),
+        (None, true) => Ok(salvage::SalvageAction::Scan { root: db, output }),
+    }
 }

@@ -2,6 +2,7 @@ mod arguments;
 mod client;
 mod offline;
 mod protocol;
+mod salvage;
 mod server;
 mod trace;
 
@@ -14,6 +15,7 @@ pub(crate) fn run() -> Result<()> {
         arguments::Action::Serve(settings) => server::run(settings),
         arguments::Action::Client(settings) => client::run(settings),
         arguments::Action::Offline(settings) => offline::run(settings),
+        arguments::Action::Salvage(settings) => salvage::run(settings),
         arguments::Action::Trace { db, key, limit } => trace::run(&db, &key, limit),
         arguments::Action::Boundaries => {
             for phase in Boundary::ALL {
