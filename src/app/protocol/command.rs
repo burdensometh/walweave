@@ -12,6 +12,12 @@ pub(crate) enum Command {
         key: Vec<u8>,
         request: ReadRequest,
     },
+    GetRange {
+        key: Vec<u8>,
+        offset: u64,
+        length: u64,
+        request: ReadRequest,
+    },
     MultiGet {
         keys: Vec<Vec<u8>>,
         request: ReadRequest,
@@ -155,6 +161,12 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
         "DELETE" => Command::Commit(vec![Mutation::Delete { key: fields.key()? }]),
         "BATCH" => Command::Commit(parse_batch(&mut fields)?),
         "GET" => Command::Get { key: fields.key()?, request: fields.view()? },
+        "RANGE" => Command::GetRange {
+            key: fields.key()?,
+            offset: fields.u64("range offset")?,
+            length: fields.u64("range length")?,
+            request: fields.view()?,
+        },
         "MULTIGET" => parse_multi_get(&mut fields)?,
         "SCAN" => Command::Scan(ScanRequest {
             start: fields.range_key("start key or *")?,

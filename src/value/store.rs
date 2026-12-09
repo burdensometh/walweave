@@ -5,16 +5,17 @@ use std::path::{Path, PathBuf};
 
 use crate::codec::{
     checksum, number_from_filename, open_new, read_frame, require_frame, sync_dir, write_frame,
-    FrameState,
+    Checksum, FrameState,
 };
 use crate::{Error, Result};
 
-use super::format::{Record, MAX_RECORD_BYTES, RECORD_MAGIC};
+use super::format::{Record, MAX_RECORD_BYTES, RECORD_MAGIC, RECORD_META};
 use super::{Reference, SegmentRecord};
 
 const SEGMENT_MAGIC: [u8; 8] = *b"WWSEG001";
 const SUFFIX: &str = ".vlog";
 pub const SEGMENT_HEADER_BYTES: u64 = 24;
+const STREAM_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SegmentInfo {
@@ -222,6 +223,106 @@ impl Segments {
             )));
         }
         Ok(record.bytes.to_vec())
+    }
+
+    /// Read a byte range of a value while validating the whole physical frame.
+    ///
+    /// The frame is streamed in fixed-size chunks so memory stays proportional
+    /// to the requested range rather than the stored value. The caller checks
+    /// the range against the indexed value size; here a range past the
+    /// referenced value indicates an inconsistent reference.
+    pub fn read_range_at(
+        directory: &Path,
+        reference: Reference,
+        key: &[u8],
+        version: u64,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>> {
+        let mut file = Self::checked_file(directory, reference.segment)?;
+        let file_len = file.metadata()?.len();
+        let label = format!("segment {}", reference.segment);
+        if reference.offset < SEGMENT_HEADER_BYTES {
+            return Err(Error::corrupt(format!("{label} reference points inside header")));
+        }
+        let size = reference.size as usize;
+        let payload = RECORD_META + key.len() + size;
+        let end = reference
+            .offset
+            .checked_add(payload as u64 + crate::codec::FRAME_OVERHEAD)
+            .ok_or_else(|| Error::corrupt(format!("{label} reference frame overflows")))?;
+        if end > file_len {
+            return Err(Error::corrupt(format!(
+                "{label} missing or truncated at offset {}",
+                reference.offset
+            )));
+        }
+        let range_end = offset
+            .checked_add(length)
+            .filter(|end| *end <= size as u64)
+            .ok_or_else(|| Error::corrupt(format!("{label} range exceeds referenced value")))?;
+
+        file.seek(SeekFrom::Start(reference.offset))?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        if header[..4] != RECORD_MAGIC
+            || payload > MAX_RECORD_BYTES
+            || u32::from_le_bytes(header[4..].try_into().unwrap()) as usize != payload
+        {
+            return Err(Error::corrupt(format!(
+                "{label} reference identity at offset {}",
+                reference.offset
+            )));
+        }
+
+        // Record identity: version, owner key and value length.
+        let mut meta = vec![0u8; RECORD_META + key.len()];
+        file.read_exact(&mut meta)?;
+        let mut integrity = Checksum::new();
+        integrity.update(&meta);
+        let stored_version = u64::from_le_bytes(meta[..8].try_into().unwrap());
+        let key_length = u32::from_le_bytes(meta[8..12].try_into().unwrap()) as usize;
+        let value_length =
+            u32::from_le_bytes(meta[12 + key.len()..RECORD_META + key.len()].try_into().unwrap());
+        if stored_version != version
+            || key_length != key.len()
+            || &meta[12..12 + key.len()] != key
+            || value_length != reference.size
+        {
+            return Err(Error::corrupt(format!(
+                "{label} reference identity at offset {}",
+                reference.offset
+            )));
+        }
+
+        // Stream the value once for the checksum, keeping only the range.
+        let mut output = Vec::with_capacity(length as usize);
+        let mut buffer = [0u8; STREAM_CHUNK];
+        let mut position = 0u64;
+        while position < size as u64 {
+            let take = ((size as u64) - position).min(STREAM_CHUNK as u64) as usize;
+            file.read_exact(&mut buffer[..take])?;
+            integrity.update(&buffer[..take]);
+            let chunk_end = position + take as u64;
+            if chunk_end > offset && position < range_end {
+                let start = offset.max(position);
+                let stop = chunk_end.min(range_end);
+                output.extend_from_slice(
+                    &buffer[(start - position) as usize..(stop - position) as usize],
+                );
+            }
+            position = chunk_end;
+        }
+        let mut stored = [0u8; 4];
+        file.read_exact(&mut stored)?;
+        let integrity = integrity.finish();
+        if integrity != u32::from_le_bytes(stored) || integrity != reference.checksum {
+            return Err(Error::corrupt(format!(
+                "{label} checksum at offset {}",
+                reference.offset
+            )));
+        }
+        Ok(output)
     }
 
     pub(crate) fn remove(&mut self, id: u64) -> Result<u64> {

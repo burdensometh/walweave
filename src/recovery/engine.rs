@@ -143,6 +143,18 @@ impl Engine {
         self.views.get(&self.segments_directory, request, key)
     }
 
+    pub fn get_range(
+        &self,
+        request: ReadRequest,
+        key: &[u8],
+        offset: u64,
+        length: u64,
+    ) -> Result<ValueStatus> {
+        self.health.ensure()?;
+        self.views
+            .get_range(&self.segments_directory, request, key, offset, length)
+    }
+
     pub fn multi_get(
         &self,
         request: ReadRequest,

@@ -38,6 +38,7 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 | `PUT key value`, `DELETE key` | Commit sequence |
 | `BATCH n key value ...` | One sequence for the whole batch. A value of `-` denotes a deletion |
 | `GET key [view]` | `VALUE version bytes`, `DELETED version`, or `ABSENT` |
+| `RANGE key offset n [view]` | `RANGE version bytes`, `DELETED version`, or `ABSENT`. Reads `n` bytes starting at `offset`. A zero length returns an empty value; a range beyond the value end is rejected |
 | `MULTIGET n key... [view]` | One sequence and ordered results. Each result is `-`, `d:version`, or `v:version:bytes` |
 | `SCAN start end n [view]` | Live keys in byte order, inclusive start and exclusive end. Use `*` on either side for an open bound |
 | `HISTORY key n [view]` | Retained versions in descending sequence order with value references or tombstones |
@@ -55,7 +56,7 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 
 ## On-disk behavior
 
-- `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to.
+- `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Range reads stream a frame in chunks and buffer only the requested bytes while still validating the whole frame. Sealed files are never appended to.
 - `journal.wal` assigns each user commit or physical relocation a transaction ID. A commit syncs the affected values, syncs its journal frame, publishes its metadata, then replies. A dropped connection around sync leaves an uncertain client outcome. An incomplete trailing frame is removed on operational reopen. A complete frame with a bad checksum is rejected.
 - `index/*.sst` contains immutable sorted version runs. `index/CURRENT` records the ordered runs and the covered journal watermark. Reopen loads the runs, replays later frames and verifies the resulting references. Compaction retains current versions and any older versions selected by open snapshots. History is limited to retained versions.
 - Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncs their new segment, commits the relocation, and then removes the old segment. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed and bytes moved. Durability is scoped to a single filesystem and the OS sync contract.

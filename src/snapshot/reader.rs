@@ -53,6 +53,17 @@ pub(crate) struct ViewIndex {
     files: RwLock<()>,
 }
 
+fn check_value_range(offset: u64, length: u64, size: u32) -> Result<()> {
+    let size = u64::from(size);
+    let within = offset.checked_add(length).is_some_and(|end| end <= size);
+    if !within {
+        return Err(Error::invalid(format!(
+            "range offset {offset} length {length} exceeds value length {size}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) struct State {
     pub(crate) index: Index,
     leases: Registry,
@@ -133,6 +144,39 @@ impl ViewIndex {
                 Ok(ValueStatus::Present { version: sequence, bytes })
             }
         }
+    }
+
+    pub(crate) fn get_range(
+        &self,
+        directory: &Path,
+        request: ReadRequest,
+        key: &[u8],
+        offset: u64,
+        length: u64,
+    ) -> Result<ValueStatus> {
+        validate_key(key)?;
+        // The file guard spans version capture and the physical read, so a
+        // commit plus segment cleanup cannot move the version being read.
+        // The guard is released when this request returns, whatever happens
+        // to the client connection, so later cleaning is never blocked.
+        let _files = self.protect()?;
+        let version = {
+            let state = self.read()?;
+            state.index.visible(key, state.sequence(request)?)
+        };
+        let Some(Version { sequence, reference }) = version else {
+            return Ok(ValueStatus::Absent);
+        };
+        let Some(reference) = reference else {
+            return Ok(ValueStatus::Deleted { version: sequence });
+        };
+        check_value_range(offset, length, reference.size)?;
+        if length == 0 {
+            // An empty range carries no bytes and needs no physical read.
+            return Ok(ValueStatus::Present { version: sequence, bytes: Vec::new() });
+        }
+        let bytes = Segments::read_range_at(directory, reference, key, sequence, offset, length)?;
+        Ok(ValueStatus::Present { version: sequence, bytes })
     }
 
     pub(crate) fn multi_get(

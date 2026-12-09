@@ -33,7 +33,10 @@ pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
     match command {
         Command::Ping => Ok(format!("OK PONG {}", std::process::id())),
         Command::Commit(batch) => Ok(format!("OK COMMIT {}", engine.commit(batch)?)),
-        Command::Get { key, request } => Ok(value(engine.get(request, &key)?)),
+        Command::Get { key, request } => Ok(value("VALUE", engine.get(request, &key)?)),
+        Command::GetRange { key, offset, length, request } => {
+            Ok(value("RANGE", engine.get_range(request, &key, offset, length)?))
+        }
         Command::MultiGet { keys, request } => Ok(multi_get(engine.multi_get(request, &keys)?)),
         Command::Scan(request) => Ok(scan(engine.scan(request)?)),
         Command::History { key, request, limit } => Ok(history(engine.history(request, &key, limit)?)),
@@ -82,12 +85,12 @@ pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
     }
 }
 
-fn value(status: ValueStatus) -> String {
+fn value(label: &str, status: ValueStatus) -> String {
     match status {
         ValueStatus::Absent => "OK ABSENT".into(),
         ValueStatus::Deleted { version } => format!("OK DELETED {version}"),
         ValueStatus::Present { version, bytes } => {
-            let mut output = format!("OK VALUE {version} ");
+            let mut output = format!("OK {label} {version} ");
             output.reserve(bytes.len().saturating_mul(2));
             field(&mut output, &bytes);
             output

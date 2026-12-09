@@ -70,6 +70,75 @@ fn open_point_preserves_batch_version_and_range_through_compaction() {
 }
 
 #[test]
+fn range_reads_check_bounds_and_track_versions_through_cleaning() {
+    let temp = Temp::new();
+    let engine = open(&temp.store());
+    let old: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let new: Vec<u8> = (0..5000u32).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+    assert_eq!(engine.commit(vec![put(b"k", &old)]).unwrap(), 1);
+    let snapshot = engine.open_snapshot().unwrap();
+    let view = ReadRequest::Snapshot(snapshot.token);
+    assert_eq!(engine.commit(vec![put(b"k", &new)]).unwrap(), 2);
+
+    // Each view reads its own version's bytes.
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 100, 40).unwrap(), present(2, &new[100..140]));
+    assert_eq!(engine.get_range(view, b"k", 100, 40).unwrap(), present(1, &old[100..140]));
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 0, 5000).unwrap(), present(2, &new));
+
+    // Zero-length ranges are empty, including one at the exact end.
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 0, 0).unwrap(), present(2, b""));
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 5000, 0).unwrap(), present(2, b""));
+
+    // Ranges past the value end are rejected, including overflowing ones.
+    assert!(matches!(engine.get_range(ReadRequest::Latest, b"k", 5001, 0), Err(Error::Invalid(_))));
+    assert!(matches!(engine.get_range(ReadRequest::Latest, b"k", 4999, 2), Err(Error::Invalid(_))));
+    assert!(matches!(engine.get_range(ReadRequest::Latest, b"k", u64::MAX, 1), Err(Error::Invalid(_))));
+
+    // Cleaning keeps the pinned segment, and ranges keep reading their version.
+    let pinned = engine.clean(5).unwrap();
+    assert_eq!(pinned.segments_pinned, 1);
+    assert_eq!(pinned.segments_removed, 0);
+    assert_eq!(engine.get_range(view, b"k", 2000, 500).unwrap(), present(1, &old[2000..2500]));
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 2000, 500).unwrap(), present(2, &new[2000..2500]));
+
+    // Once the snapshot closes, cleaning removes the old segment; ranges still resolve.
+    engine.close_snapshot(snapshot.token).unwrap();
+    assert_eq!(engine.clean(5).unwrap().segments_removed, 1);
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 2000, 500).unwrap(), present(2, &new[2000..2500]));
+    assert!(matches!(engine.get_range(view, b"k", 0, 1), Err(Error::Missing(_))));
+
+    // Absent, deleted and empty values report their status.
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"missing", 0, 1).unwrap(), ValueStatus::Absent);
+    assert_eq!(engine.commit(vec![delete(b"k")]).unwrap(), 3);
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 0, 1).unwrap(), ValueStatus::Deleted { version: 3 });
+    assert_eq!(engine.commit(vec![put(b"e", b"")]).unwrap(), 4);
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"e", 0, 0).unwrap(), present(4, b""));
+    assert!(matches!(engine.get_range(ReadRequest::Latest, b"e", 1, 0), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn range_read_validates_the_whole_frame_without_holding_it() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let engine = open(&store);
+    let value: Vec<u8> = (0..6000u32).map(|i| (i % 253) as u8).collect();
+    engine.commit(vec![put(b"k", &value)]).unwrap();
+    let reference = engine.history(ReadRequest::Latest, b"k", 1).unwrap()[0].reference.unwrap();
+
+    assert_eq!(engine.get_range(ReadRequest::Latest, b"k", 10, 25).unwrap(), present(1, &value[10..35]));
+
+    // Corrupt a value byte outside the requested window: the streamed
+    // checksum covers the whole frame, so the short read must still fail.
+    let path = store.join(format!("values/{:020}.vlog", reference.segment));
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(reference.offset + 8 + 16 + 1 + 5000)).unwrap();
+    file.write_all(b"X").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(matches!(engine.get_range(ReadRequest::Latest, b"k", 10, 25), Err(Error::Corrupt(_))));
+}
+
+#[test]
 fn flush_and_replay_preserve_checkpoints_and_tombstones() {
     let temp = Temp::new();
     let store = temp.store();

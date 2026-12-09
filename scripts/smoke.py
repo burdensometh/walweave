@@ -71,13 +71,22 @@ def exercise(binary, root):
             assert updated.wait(12), writer_result
             assert len(writer_result) >= 3 and writer_result[2] == "OK COMMIT 4", writer_result
             assert request(address, f"GET 61 {token}") == f"OK VALUE 1 {initial}"
+            assert request(address, f"RANGE 61 0 8 {token}") == f"OK RANGE 1 {'fa' * 8}"
             answer = request(address, "CLEAN 32")
             assert answer.startswith("OK CLEAN ") and "pinned=1" in answer, answer
             assert request(address, f"GET 61 {token}") == f"OK VALUE 1 {initial}"
+            assert request(address, f"RANGE 61 4992 8 {token}") == f"OK RANGE 1 {'fa' * 8}"
         finally:
             released.set()
             writer.join(timeout=12)
         assert writer_result == [f"OK COMMIT {i}" for i in range(2, 8)], writer_result
+        assert request(address, "RANGE 61 0 1") == "OK RANGE 7 06"
+        assert request(address, "RANGE 61 1 4") == "OK RANGE 7 abababab"
+        assert request(address, "RANGE 61 2501 0") == "OK RANGE 7 _"
+        assert request(address, "RANGE 61 2500 2").startswith("ERR invalid ")
+        assert request(address, "RANGE 61 2502 0").startswith("ERR invalid ")
+        assert request(address, "RANGE 62 0 1") == "OK RANGE 1 55"
+        assert request(address, "RANGE 63 0 1") == "OK ABSENT"
         assert request(address, "PING") == pong
         assert request(address, f"CLOSE {token}") == f"OK CLOSED {token}"
         assert request(address, "CLEAN 32").startswith("OK CLEAN ")
