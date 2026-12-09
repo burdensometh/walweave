@@ -1,4 +1,6 @@
-use crate::reclaim::{authoritative, copy_batch, estimate, CleanReport, ReclaimPlan};
+use crate::reclaim::{
+    authoritative, copy_batch, estimate, CleanReport, ReclaimPlan, MAX_CLEAN_BUDGET,
+};
 use crate::wal::Operation;
 use crate::{Error, Result, MAX_MUTATIONS};
 
@@ -75,15 +77,24 @@ impl Engine {
         Ok(selection.plan)
     }
 
-    pub fn clean(&self, limit: usize) -> Result<CleanReport> {
-        if !(1..=256).contains(&limit) {
-            return Err(Error::invalid("clean segment limit must be 1..256"));
+    /// Relocate live value records while capping the physical bytes copied in
+    /// this round. Records that fit the budget are moved even when their whole
+    /// segment does not; the segment is removed only once every record has left
+    /// it. A record larger than the budget stays in place and is reported as
+    /// blocked while the remaining records keep progressing. Each relocation is
+    /// journaled before the old segment is deleted, so an interrupted round can
+    /// be continued simply by calling `clean` again after reopening the store.
+    pub fn clean(&self, budget_bytes: u64) -> Result<CleanReport> {
+        if !(1..=MAX_CLEAN_BUDGET).contains(&budget_bytes) {
+            return Err(Error::invalid(format!(
+                "clean byte budget must be 1..{MAX_CLEAN_BUDGET}"
+            )));
         }
         let mut writer = self.writer()?;
-        self.health.write(|| self.clean_with_writer(&mut writer, limit))
+        self.health.write(|| self.clean_with_writer(&mut writer, budget_bytes))
     }
 
-    fn clean_with_writer(&self, writer: &mut Writer, limit: usize) -> Result<CleanReport> {
+    fn clean_with_writer(&self, writer: &mut Writer, budget: u64) -> Result<CleanReport> {
         let checkpoint = self.checkpoint(writer, true)?;
         let mut selection = {
             let state = self.views.read()?;
@@ -98,22 +109,45 @@ impl Engine {
             bytes_before: selection.plan.segments.iter().map(|usage| usage.physical_bytes).sum(),
             ..CleanReport::default()
         };
+        // Any sealed, unpinned segment is a candidate even when it holds only
+        // live bytes: the budget can still relocate its records across rounds.
         let candidates = selection
             .plan
             .segments
             .iter()
-            .filter(|usage| !usage.active && usage.pinned_bytes == 0 && usage.reclaimable_bytes > 0)
+            .filter(|usage| !usage.active && usage.pinned_bytes == 0)
             .map(|usage| usage.segment)
-            .take(limit)
             .collect::<Vec<_>>();
         if !candidates.is_empty() && writer.segments.active_id().is_none() {
             // Keep an allocated identifier above files that are eligible for deletion.
             writer.segments.rotate()?;
         }
 
+        let mut remaining = budget;
         for id in candidates {
             let rows = selection.rows.remove(&id).unwrap_or_default();
-            for group in rows.chunks(MAX_MUTATIONS) {
+            // Plan the round for this segment before touching storage: oversized
+            // records block, everything else moves while the budget allows it.
+            let mut movable = Vec::with_capacity(rows.len());
+            let mut leftovers = 0usize;
+            for row in &rows {
+                let reference = row.version.reference.expect("selection only keeps live records");
+                let physical = reference.record_bytes(row.key.len());
+                if physical > budget {
+                    report.values_blocked += 1;
+                    report.bytes_blocked += physical;
+                    leftovers += 1;
+                    continue;
+                }
+                if physical > remaining {
+                    leftovers += 1;
+                    continue;
+                }
+                remaining -= physical;
+                movable.push(row.clone());
+            }
+
+            for group in movable.chunks(MAX_MUTATIONS) {
                 let batch = copy_batch(&mut writer.segments, group)?;
                 self.control.arrive(Boundary::RelocationValuesSynced);
                 let records = batch.changes.len();
@@ -123,13 +157,18 @@ impl Engine {
                 report.records_relocated += records;
                 report.bytes_relocated += batch.bytes;
             }
-            {
-                let _readers = self.views.retire()?;
-                self.control.arrive(Boundary::BeforeSegmentDelete);
-                report.bytes_removed += writer.segments.remove(id)?;
-                self.control.arrive(Boundary::SegmentDeleted);
-                report.segments_removed += 1;
+
+            if leftovers > 0 {
+                // The segment still owns records: a later round (or a larger
+                // budget for the blocked ones) has to finish draining it.
+                report.segments_partial += 1;
+                continue;
             }
+            let _readers = self.views.retire()?;
+            self.control.arrive(Boundary::BeforeSegmentDelete);
+            report.bytes_removed += writer.segments.remove(id)?;
+            self.control.arrive(Boundary::SegmentDeleted);
+            report.segments_removed += 1;
         }
         report.bytes_after = writer.segments.list()?.iter().map(|file| file.bytes).sum();
         Ok(report)

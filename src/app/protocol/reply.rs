@@ -67,7 +67,7 @@ pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
             }
             Ok(output)
         }
-        Command::Clean(limit) => Ok(clean(engine.clean(limit)?)),
+        Command::Clean(budget) => Ok(clean(engine.clean(budget)?)),
         Command::Verify => {
             let report = engine.verify()?;
             Ok(format!(
@@ -157,9 +157,11 @@ fn usage(output: &mut String, entry: &SegmentUsage) {
 
 fn clean(report: CleanReport) -> String {
     format!(
-        "OK CLEAN generation={} removed={} pinned={} pruned={} moved={} removed_bytes={} moved_bytes={} before={} after={}",
+        "OK CLEAN generation={} removed={} pinned={} pruned={} moved={} removed_bytes={} moved_bytes={} blocked={} blocked_bytes={} partial={} before={} after={}",
         report.generation, report.segments_removed, report.segments_pinned, report.versions_pruned,
-        report.records_relocated, report.bytes_removed, report.bytes_relocated, report.bytes_before, report.bytes_after,
+        report.records_relocated, report.bytes_removed, report.bytes_relocated,
+        report.values_blocked, report.bytes_blocked, report.segments_partial,
+        report.bytes_before, report.bytes_after,
     )
 }
 

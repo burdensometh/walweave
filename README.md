@@ -44,7 +44,7 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 | `OPEN`, `CLOSE token`, `SNAPSHOTS` | Create, release or list live read points |
 | `FLUSH`, `COMPACT` | Publish a delta run or merge retained rows into one immutable run |
 | `ROTATE` | Start a new active value segment |
-| `PLAN`, `CLEAN n` | Estimate per-segment space or clean up to `n` eligible sealed segments |
+| `PLAN`, `CLEAN n` | Estimate per-segment space or clean sealed segments while relocating at most `n` physical bytes this round |
 | `STATS`, `RUNS`, `SEGMENTS` | Counters, immutable runs and value files |
 | `SEGMENT id offset n` | Physical frame metadata at or after an inclusive offset |
 | `VERIFY` | Read every indexed value and check its physical owner and payload checksum |
@@ -58,7 +58,7 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 - `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to.
 - `journal.wal` assigns each user commit or physical relocation a transaction ID. A commit syncs the affected values, syncs its journal frame, publishes its metadata, then replies. A dropped connection around sync leaves an uncertain client outcome. An incomplete trailing frame is removed on operational reopen. A complete frame with a bad checksum is rejected.
 - `index/*.sst` contains immutable sorted version runs. `index/CURRENT` records the ordered runs and the covered journal watermark. Reopen loads the runs, replays later frames and verifies the resulting references. Compaction retains current versions and any older versions selected by open snapshots. History is limited to retained versions.
-- Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncs their new segment, commits the relocation, and then removes the old segment. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed and bytes moved. Durability is scoped to a single filesystem and the OS sync contract.
+- Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For every other sealed segment, the store copies still-referenced records in physical-size order, stopping once the byte budget is spent, commits each relocation, and removes a segment only after its last record has left. A record whose own physical size exceeds the round budget stays in place and is reported as blocked; the other records keep moving. Partially drained segments are reported as `partial` and a later `CLEAN`, including after reopening the store, continues from the durable relocations already journaled. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed, bytes moved, and the blocked/partial counts. Durability is scoped to a single filesystem and the OS sync contract.
 
 ## Offline operations
 

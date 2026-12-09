@@ -22,6 +22,11 @@ pub struct ReclaimPlan {
     pub versions_retained: usize,
 }
 
+/// Maximum bytes a single cleaning round is allowed to relocate. Chosen above
+/// the largest legal value record so an oversized value can always be freed by
+/// raising the budget instead of being permanently blocked.
+pub const MAX_CLEAN_BUDGET: u64 = 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CleanReport {
     pub generation: u64,
@@ -33,6 +38,13 @@ pub struct CleanReport {
     pub bytes_relocated: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
+    /// Records whose physical size exceeds the round's budget. They stay in
+    /// their original segment and keep that segment from being removed.
+    pub values_blocked: usize,
+    pub bytes_blocked: u64,
+    /// Eligible segments that still hold records after the round (at least one
+    /// record was relocated away, or an oversized record blocked removal).
+    pub segments_partial: usize,
 }
 
 #[derive(Default)]

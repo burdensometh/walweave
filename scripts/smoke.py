@@ -71,8 +71,9 @@ def exercise(binary, root):
             assert updated.wait(12), writer_result
             assert len(writer_result) >= 3 and writer_result[2] == "OK COMMIT 4", writer_result
             assert request(address, f"GET 61 {token}") == f"OK VALUE 1 {initial}"
-            answer = request(address, "CLEAN 32")
+            answer = request(address, "CLEAN 1048576")
             assert answer.startswith("OK CLEAN ") and "pinned=1" in answer, answer
+            assert " blocked=0 " in answer, answer
             assert request(address, f"GET 61 {token}") == f"OK VALUE 1 {initial}"
         finally:
             released.set()
@@ -80,7 +81,7 @@ def exercise(binary, root):
         assert writer_result == [f"OK COMMIT {i}" for i in range(2, 8)], writer_result
         assert request(address, "PING") == pong
         assert request(address, f"CLOSE {token}") == f"OK CLOSED {token}"
-        assert request(address, "CLEAN 32").startswith("OK CLEAN ")
+        assert request(address, "CLEAN 1048576").startswith("OK CLEAN ")
         assert not (store / "values" / "00000000000000000001.vlog").exists()
     finally:
         if server.poll() is None:

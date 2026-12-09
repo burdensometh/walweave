@@ -100,12 +100,12 @@ fn clean_moves_live_references_and_protects_pinned_segments() {
         let read = engine.open_snapshot().unwrap();
         engine.rotate().unwrap();
         engine.commit(vec![put(b"pin", b"second")]).unwrap();
-        let first = engine.clean(5).unwrap();
+        let first = engine.clean(64 * 1024).unwrap();
         assert_eq!(first.segments_pinned, 1);
         assert_eq!(first.segments_removed, 0);
         assert_eq!(engine.get(ReadRequest::Snapshot(read.token), b"pin").unwrap(), present(1, b"first"));
         engine.close_snapshot(read.token).unwrap();
-        let second = engine.clean(5).unwrap();
+        let second = engine.clean(64 * 1024).unwrap();
         assert_eq!(second.segments_removed, 1);
         assert_eq!(second.records_relocated, 1);
         assert!(!store.join("values/00000000000000000001.vlog").exists());
@@ -113,6 +113,144 @@ fn clean_moves_live_references_and_protects_pinned_segments() {
     let reopened = open(&store);
     assert_eq!(reopened.get(ReadRequest::Latest, b"pin").unwrap(), present(2, b"second"));
     assert_eq!(reopened.get(ReadRequest::Latest, b"keep").unwrap(), present(1, &kept));
+}
+
+fn segment_count(store: &Path) -> usize {
+    fs::read_dir(store.join("values")).unwrap().count()
+}
+
+#[test]
+fn clean_obeys_a_byte_budget_and_drains_segments_over_rounds() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let engine = open(&store);
+    // Four records that each fit the budget but together do not.
+    let payload = vec![9; 400];
+    engine.commit(vec![
+        put(b"k1", &payload),
+        put(b"k2", &payload),
+        put(b"k3", &payload),
+        put(b"k4", &payload),
+    ]).unwrap();
+    engine.rotate().unwrap();
+    // A later write lands in a newer segment, leaving the first fully sealed.
+    engine.commit(vec![put(b"tail", b"x")]).unwrap();
+    let before = segment_count(&store);
+    assert!(before >= 2);
+
+    let budget = 512;
+    let first = engine.clean(budget).unwrap();
+    assert_eq!(first.values_blocked, 0);
+    assert!(first.bytes_relocated <= budget);
+    assert!(first.records_relocated >= 1);
+    // The first segment cannot have been removed: not all of its records moved.
+    assert!(store.join("values/00000000000000000001.vlog").exists());
+    assert_eq!(first.segments_partial, 1);
+    assert_eq!(first.segments_removed, 0);
+
+    let mut total_moved = first.records_relocated;
+    let mut rounds = 1;
+    loop {
+        let report = engine.clean(budget).unwrap();
+        total_moved += report.records_relocated;
+        rounds += 1;
+        if report.segments_removed > 0 {
+            assert!(report.segments_removed >= 1);
+            break;
+        }
+        assert!(rounds < 10, "segment never drained within the byte budget");
+    }
+    assert_eq!(total_moved, 4);
+    assert!(!store.join("values/00000000000000000001.vlog").exists());
+    for (key, value) in [(b"k1".as_slice(), &payload), (b"k2", &payload), (b"k3", &payload), (b"k4", &payload)] {
+        assert_eq!(engine.get(ReadRequest::Latest, key).unwrap(), present(1, value));
+    }
+    assert_eq!(engine.verify().unwrap().references, 5);
+}
+
+#[test]
+fn clean_leaves_oversized_values_in_place_and_keeps_moving_the_rest() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let engine = open(&store);
+    let oversized = vec![7; 1500];
+    engine.commit(vec![
+        put(b"big", &oversized),
+        put(b"small-a", b"aa"),
+        put(b"small-b", b"bb"),
+    ]).unwrap();
+    engine.rotate().unwrap();
+    engine.commit(vec![put(b"tail", b"z")]).unwrap();
+
+    let budget = 512;
+    let report = engine.clean(budget).unwrap();
+    assert_eq!(report.values_blocked, 1);
+    assert!(report.bytes_blocked > budget);
+    assert_eq!(report.records_relocated, 2);
+    assert!(report.bytes_relocated <= budget);
+    assert_eq!(report.segments_partial, 1);
+    assert_eq!(report.segments_removed, 0);
+    // The blocked record still reads from its original location.
+    assert_eq!(engine.get(ReadRequest::Latest, b"big").unwrap(), present(1, &oversized));
+    assert_eq!(engine.get(ReadRequest::Latest, b"small-a").unwrap(), present(1, b"aa"));
+
+    // Repeating the same budget cannot make progress on the oversized record.
+    let again = engine.clean(budget).unwrap();
+    assert_eq!(again.values_blocked, 1);
+    assert_eq!(again.records_relocated, 0);
+    assert_eq!(again.segments_removed, 0);
+    assert!(store.join("values/00000000000000000001.vlog").exists());
+
+    // A budget that covers the record finishes the drain and frees the segment.
+    let freed = engine.clean(8 * 1024 * 1024).unwrap();
+    assert_eq!(freed.values_blocked, 0);
+    assert_eq!(freed.records_relocated, 1);
+    assert!(freed.segments_removed >= 1);
+    assert!(!store.join("values/00000000000000000001.vlog").exists());
+    assert_eq!(engine.get(ReadRequest::Latest, b"big").unwrap(), present(1, &oversized));
+    assert_eq!(engine.verify().unwrap().references, 4);
+}
+
+#[test]
+fn clean_resumes_a_partial_drain_after_reopen() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let payload = vec![5; 400];
+    {
+        let engine = open(&store);
+        engine.commit(vec![
+            put(b"k1", &payload),
+            put(b"k2", &payload),
+            put(b"k3", &payload),
+        ]).unwrap();
+        engine.rotate().unwrap();
+        engine.commit(vec![put(b"tail", b"q")]).unwrap();
+        let report = engine.clean(512).unwrap();
+        assert_eq!(report.segments_removed, 0);
+        assert_eq!(report.segments_partial, 1);
+        assert!(report.records_relocated >= 1);
+        assert!(store.join("values/00000000000000000001.vlog").exists());
+    }
+
+    let reopened = open(&store);
+    assert_eq!(reopened.verify().unwrap().references, 4);
+    let finished = reopened.clean(8 * 1024 * 1024).unwrap();
+    assert!(finished.segments_removed >= 1);
+    assert_eq!(finished.values_blocked, 0);
+    assert!(!store.join("values/00000000000000000001.vlog").exists());
+    for key in [b"k1".as_slice(), b"k2", b"k3"] {
+        assert_eq!(reopened.get(ReadRequest::Latest, key).unwrap(), present(1, &payload));
+    }
+    assert_eq!(reopened.get(ReadRequest::Latest, b"tail").unwrap(), present(2, b"q"));
+}
+
+#[test]
+fn clean_rejects_out_of_range_byte_budgets() {
+    let temp = Temp::new();
+    let engine = open(&temp.store());
+    engine.commit(vec![put(b"a", b"x")]).unwrap();
+    assert!(matches!(engine.clean(0), Err(Error::Invalid(_))));
+    assert!(matches!(engine.clean(u64::MAX), Err(Error::Invalid(_))));
 }
 
 #[test]
