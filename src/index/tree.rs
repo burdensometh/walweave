@@ -112,6 +112,19 @@ impl Index {
         Self::at_view(versions, view)
     }
 
+    /// The retained reference for the exact commit version of a key.
+    ///
+    /// Follow replay addresses commits by their commit sequence, which is also
+    /// the logical version assigned to every write in that commit. Returns
+    /// `None` when the version was pruned by compaction; `Some(None)` marks a
+    /// retained tombstone.
+    pub(crate) fn version(&self, key: &[u8], sequence: u64) -> Option<Version> {
+        self.keys
+            .get(key)?
+            .get(&sequence)
+            .map(|reference| Version { sequence, reference: *reference })
+    }
+
     fn at_view(versions: &Versions, view: u64) -> Option<Version> {
         versions
             .range(..=view)
@@ -174,13 +187,27 @@ impl Index {
         self.dirty.clear();
     }
 
-    pub(crate) fn compact(&self, views: &BTreeSet<u64>) -> Self {
+    /// Build the retained index for a checkpoint.
+    ///
+    /// Snapshot `views` are point-in-time read tokens: for each key they keep
+    /// the version visible at each token sequence (and at the current head).
+    /// Follow `cursors` are acknowledged replication positions: a follower at
+    /// cursor `C` still needs every commit after `C`, so *all* versions with
+    /// sequence greater than the slowest cursor are retained. The union over
+    /// cursors is therefore the range above the smallest cursor.
+    pub(crate) fn compact(&self, views: &BTreeSet<u64>, follow_cursors: &BTreeSet<u64>) -> Self {
         let mut result = Self::seeded(self.sequence);
+        let slowest_follow = follow_cursors.iter().copied().min();
         for (key, versions) in &self.keys {
             let mut retained = Versions::new();
             for view in views.iter().copied().chain(std::iter::once(self.sequence)) {
                 if let Some(version) = Self::at_view(versions, view) {
                     retained.insert(version.sequence, version.reference);
+                }
+            }
+            if let Some(cursor) = slowest_follow {
+                for (&sequence, &reference) in versions.range((Bound::Excluded(cursor), Bound::Unbounded)) {
+                    retained.insert(sequence, reference);
                 }
             }
             if !retained.is_empty() {

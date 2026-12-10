@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::follow::{FollowLeaseInfo, FollowRegistry};
 use crate::index::{Index, IndexStats, Row, Version};
 use crate::value::Segments;
 use crate::{validate_key, Error, Result};
@@ -56,11 +57,16 @@ pub(crate) struct ViewIndex {
 pub(crate) struct State {
     pub(crate) index: Index,
     leases: Registry,
+    pub(crate) follow: FollowRegistry,
 }
 
 impl State {
     pub(crate) fn views(&self) -> BTreeSet<u64> {
         self.leases.sequences()
+    }
+
+    pub(crate) fn follow_cursors(&self) -> BTreeSet<u64> {
+        self.follow.cursors()
     }
 
     fn sequence(&self, request: ReadRequest) -> Result<u64> {
@@ -74,7 +80,11 @@ impl State {
 impl ViewIndex {
     pub(crate) fn new(index: Index) -> Self {
         Self {
-            state: RwLock::new(State { index, leases: Registry::default() }),
+            state: RwLock::new(State {
+                index,
+                leases: Registry::default(),
+                follow: FollowRegistry::default(),
+            }),
             files: RwLock::new(()),
         }
     }
@@ -87,7 +97,7 @@ impl ViewIndex {
         self.state.write().map_err(|_| Error::Unavailable("view state lock failed".into()))
     }
 
-    fn protect(&self) -> Result<RwLockReadGuard<'_, ()>> {
+    pub(crate) fn protect(&self) -> Result<RwLockReadGuard<'_, ()>> {
         self.files.read().map_err(|_| Error::Unavailable("file protection lock failed".into()))
     }
 
@@ -112,6 +122,62 @@ impl ViewIndex {
     pub(crate) fn stats(&self) -> Result<(IndexStats, usize, Duration)> {
         let state = self.read()?;
         Ok((state.index.stats(), state.leases.list().len(), state.leases.oldest_age()))
+    }
+
+    // --- Follow leases -------------------------------------------------------
+
+    pub(crate) fn follow_open(
+        &self,
+        after: u64,
+        name: Option<String>,
+    ) -> Result<FollowLeaseInfo> {
+        let now = Instant::now();
+        let mut state = self.write()?;
+        let head = state.index.sequence();
+        state.follow.open(after, name, head, now)
+    }
+
+    pub(crate) fn follow_info(&self, token: u64) -> Result<FollowLeaseInfo> {
+        let state = self.read()?;
+        state
+            .follow
+            .info(token, state.index.sequence(), Instant::now())
+    }
+
+    /// Install or advance the implicit cursor backing `FOLLOW <cursor>`.
+    pub(crate) fn follow_checkpoint_cursor(&self, after: u64) -> Result<u64> {
+        let now = Instant::now();
+        let mut state = self.write()?;
+        let head = state.index.sequence();
+        state.follow.checkpoint_default(after, head, now)
+    }
+
+    pub(crate) fn follow_mark_delivered(&self, token: u64, sequence: u64) -> Result<()> {
+        self.write()?.follow.mark_delivered(token, sequence)
+    }
+
+    pub(crate) fn follow_ack(
+        &self,
+        token: u64,
+        sequence: Option<u64>,
+    ) -> Result<FollowLeaseInfo> {
+        let now = Instant::now();
+        let mut state = self.write()?;
+        let head = state.index.sequence();
+        state.follow.ack(token, sequence, head, now)
+    }
+
+    pub(crate) fn follow_close(&self, token: u64) -> Result<()> {
+        self.write()?.follow.close(token)
+    }
+
+    pub(crate) fn follow_list(&self) -> Result<Vec<FollowLeaseInfo>> {
+        let state = self.read()?;
+        Ok(state.follow.list(state.index.sequence(), Instant::now()))
+    }
+
+    pub(crate) fn follow_count(&self) -> usize {
+        self.read().map(|state| state.follow.len()).unwrap_or(0)
     }
 
     pub(crate) fn get(&self, directory: &Path, request: ReadRequest, key: &[u8]) -> Result<ValueStatus> {

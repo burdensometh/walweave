@@ -23,7 +23,11 @@ impl Engine {
         let sequence = state.index.sequence();
         let before = state.index.stats();
         let end = writer.journal.end();
-        let compacted = merge.then(|| state.index.compact(&state.views()));
+        let compacted = merge.then(|| {
+            state
+                .index
+                .compact(&state.views(), &state.follow_cursors())
+        });
         if !merge && before.pending_versions == 0 {
             let catalog = writer.disk.catalog();
             return Ok(CheckpointInfo {
@@ -69,6 +73,7 @@ impl Engine {
         let selection = estimate(
             &state.index,
             &state.views(),
+            &state.follow_cursors(),
             writer.segments.list()?,
             writer.segments.active_id(),
         )?;

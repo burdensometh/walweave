@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::codec::{open_new, read_frame, sync_dir, write_frame, FrameState, FRAME_OVERHEAD};
 use crate::{Error, Result};
 
-use super::record::{Entry, MAX_WAL_PAYLOAD, RECORD_MAGIC};
+use super::record::{Entry, Operation, MAX_WAL_PAYLOAD, RECORD_MAGIC};
 
 const FILE_MAGIC: &[u8; 8] = b"WWWAL001";
 pub const WAL_HEADER_BYTES: u64 = 8;
@@ -144,6 +144,42 @@ impl Journal {
 
     pub(crate) fn end(&self) -> u64 {
         self.end
+    }
+
+    /// Find the durable commit frame carrying `sequence`.
+    ///
+    /// Commit sequences are dense and ascending across user transactions, so
+    /// the scan stops once a later commit is seen. Relocation frames do not
+    /// carry a commit sequence and are skipped. Returns `None` when no complete
+    /// commit with that sequence exists (for example a cursor ahead of the
+    /// durable head or a frame lost to tail truncation).
+    pub(crate) fn find_commit(&mut self, sequence: u64) -> Result<Option<Entry>> {
+        let file_len = self.file.metadata()?.len();
+        let mut offset = WAL_HEADER_BYTES;
+        loop {
+            let frame = match read_frame(
+                &mut self.file,
+                RECORD_MAGIC,
+                offset,
+                file_len,
+                MAX_WAL_PAYLOAD,
+                "journal",
+            )? {
+                FrameState::Complete(frame) => frame,
+                FrameState::End | FrameState::Torn => break,
+            };
+            let entry = Entry::decode(&frame.bytes)?;
+            if let Operation::Commit { sequence: found, .. } = &entry.operation {
+                if *found == sequence {
+                    return Ok(Some(entry));
+                }
+                if *found > sequence {
+                    return Ok(None);
+                }
+            }
+            offset = frame.end;
+        }
+        Ok(None)
     }
 
     pub(crate) fn append_and_sync(&mut self, entry: &Entry) -> Result<()> {

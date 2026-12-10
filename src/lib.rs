@@ -1,6 +1,7 @@
 //! A single-writer directory store with an MVCC index and an external value log.
 
 mod codec;
+pub mod follow;
 pub mod index;
 pub mod reclaim;
 pub mod recovery;
@@ -28,6 +29,9 @@ pub enum Error {
     Busy(String),
     Limit(String),
     Unavailable(String),
+    /// A follow cursor points before the oldest commit whose bytes are still
+    /// retained. The gap is reported instead of silently serving newer commits.
+    Gap(String),
 }
 
 impl Error {
@@ -41,11 +45,16 @@ impl Error {
             Self::Busy(_) => "busy",
             Self::Limit(_) => "limit",
             Self::Unavailable(_) => "unavailable",
+            Self::Gap(_) => "gap",
         }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
+    }
+
+    pub fn gap(message: impl Into<String>) -> Self {
+        Self::Gap(message.into())
     }
 
     pub fn corrupt(message: impl Into<String>) -> Self {
@@ -67,7 +76,8 @@ impl fmt::Display for Error {
             | Self::Conflict(message)
             | Self::Busy(message)
             | Self::Limit(message)
-            | Self::Unavailable(message) => f.write_str(message),
+            | Self::Unavailable(message)
+            | Self::Gap(message) => f.write_str(message),
         }
     }
 }

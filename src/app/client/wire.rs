@@ -71,6 +71,7 @@ impl Reply {
             Some("conflict") => Error::Conflict(description),
             Some("busy") => Error::Busy(description),
             Some("limit") => Error::Limit(description),
+            Some("gap") => Error::Gap(description),
             Some("io" | "unavailable") => Error::Unavailable(description),
             _ => Error::corrupt("unrecognized server error code"),
         };

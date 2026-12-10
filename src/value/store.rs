@@ -224,6 +224,27 @@ impl Segments {
         Ok(record.bytes.to_vec())
     }
 
+    /// Read a frame for follow replay.
+    ///
+    /// Returns `Ok(None)` when the owning segment file has already been
+    /// reclaimed, which the follow layer reports as a retention gap. A
+    /// present-but-invalid frame is genuine corruption and still errors.
+    pub fn read_follow_at(
+        directory: &Path,
+        reference: Reference,
+        key: &[u8],
+        version: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        if !Self::path_for(directory, reference.segment).exists() {
+            return Ok(None);
+        }
+        match Self::read_at(directory, reference, key, version) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Error::Corrupt(message)) if message.contains("is missing") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn remove(&mut self, id: u64) -> Result<u64> {
         if self.active_id() == Some(id) || self.dirty.contains_key(&id) {
             return Err(Error::Conflict(format!("segment {id} is still writable")));

@@ -1,5 +1,6 @@
 mod batch;
 mod files;
+mod follow;
 mod wire;
 
 use std::io::{self, Write};
@@ -24,6 +25,9 @@ pub(super) fn run(settings: ClientSettings) -> Result<()> {
             files::get(&mut session, &key, &view, &path, replace)?;
         }
         ClientMode::BatchFile(path) => batch::submit(&mut session, &path)?,
+        ClientMode::Follow(settings) => {
+            follow::run(&mut session, settings)?;
+        }
     }
     Ok(())
 }

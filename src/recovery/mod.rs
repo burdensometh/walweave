@@ -2,6 +2,7 @@ mod archive;
 mod audit;
 mod control;
 mod engine;
+mod follow;
 mod health;
 mod maintenance;
 mod startup;

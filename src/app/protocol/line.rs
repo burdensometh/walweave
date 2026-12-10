@@ -3,7 +3,9 @@ use std::io::{BufRead, Write};
 use walweave::{Error, Result, MAX_BATCH_BYTES};
 
 pub(crate) const MAX_REQUEST: usize = MAX_BATCH_BYTES * 2 + 32 * 1024;
-pub(crate) const MAX_RESPONSE: usize = 36 * 1024 * 1024;
+// A follow commit can carry a full 32 MiB batch, whose hex encoding doubles
+// the payload; leave room for the reply prefix.
+pub(crate) const MAX_RESPONSE: usize = MAX_BATCH_BYTES * 2 + 64 * 1024;
 
 pub(crate) fn append_hex(output: &mut String, bytes: &[u8]) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";

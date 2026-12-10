@@ -1,11 +1,12 @@
 use std::fmt::Write;
 
+use walweave::follow::{FollowEvent, FollowLeaseInfo, FollowPage};
 use walweave::index::Version;
 use walweave::reclaim::{CleanReport, SegmentUsage};
 use walweave::recovery::{CheckpointInfo, Engine, StoreStats};
 use walweave::snapshot::{MultiRead, ReadEntry, ValueStatus};
 use walweave::value::SegmentRecord;
-use walweave::{Error, Result};
+use walweave::{Error, Mutation, Result};
 
 use super::{append_hex, Command};
 
@@ -79,6 +80,31 @@ pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
         Command::Runs => Ok(runs(engine.stats()?)),
         Command::Segments => Ok(segments(engine.stats()?)),
         Command::Segment { id, after, limit } => Ok(records(engine.inspect_segment(id, after, limit)?)),
+        Command::FollowOpen { after, name } => {
+            let info = engine.follow_open(after, name)?;
+            Ok(follow_open(&info))
+        }
+        Command::FollowNext { token, limit } => {
+            let page = engine.follow_next(token, limit)?;
+            Ok(follow_page(&page, limit))
+        }
+        Command::FollowAck { token, sequence } => Ok(follow_ack(engine.follow_ack(token, sequence)?)),
+        Command::FollowClose(token) => {
+            engine.follow_close(token)?;
+            Ok(format!("OK FOLLOW CLOSE {token}"))
+        }
+        Command::FollowList => Ok(follow_list(engine.follow_list()?)),
+        Command::FollowStatus => {
+            let (head, leases) = engine.follow_status()?;
+            Ok(format!("OK FOLLOW STATUS sequence={head} leases={leases}"))
+        }
+        Command::FollowOnce(after) => match engine.follow_cursor(after)? {
+            Some(event) => Ok(follow_commit(&event)),
+            None => {
+                let (head, _) = engine.follow_status()?;
+                Ok(format!("OK FOLLOW UPTO_DATE {after} {head}"))
+            }
+        },
     }
 }
 
@@ -205,6 +231,86 @@ fn records(records: Vec<SegmentRecord>) -> String {
             record.reference.offset, record.version, record.reference.size, record.reference.checksum,
         ).unwrap();
         field(&mut output, &record.key);
+    }
+    output
+}
+
+fn write_follow_mutation(output: &mut String, mutation: &Mutation) {
+    match mutation {
+        Mutation::Put { key, value } => {
+            output.push(' ');
+            append_hex(output, key);
+            output.push(' ');
+            field(output, value);
+        }
+        Mutation::Delete { key } => {
+            output.push(' ');
+            append_hex(output, key);
+            output.push(' ');
+            output.push('-');
+        }
+    }
+}
+
+/// Single-commit reply. The change encoding after `sequence count` is identical
+/// to a `BATCH` request: `KEY_HEX VALUE_HEX`, `KEY_HEX _` for an empty value
+/// and `KEY_HEX -` for a deletion.
+fn follow_commit(event: &FollowEvent) -> String {
+    let mut output = format!("OK FOLLOW COMMIT {} {}", event.sequence, event.mutations.len());
+    for mutation in &event.mutations {
+        write_follow_mutation(&mut output, mutation);
+    }
+    output
+}
+
+fn follow_page(page: &FollowPage, requested_limit: usize) -> String {
+    if page.events.is_empty() {
+        return format!("OK FOLLOW EMPTY {} {} {}", page.token, page.cursor, page.head);
+    }
+    if requested_limit == 1 && page.events.len() == 1 {
+        return follow_commit(&page.events[0]);
+    }
+    let mut output = format!(
+        "OK FOLLOW PAGE {} {} {}",
+        page.events.len(),
+        page.cursor,
+        page.head,
+    );
+    for event in &page.events {
+        write!(output, " {} {}", event.sequence, event.mutations.len()).unwrap();
+        for mutation in &event.mutations {
+            write_follow_mutation(&mut output, mutation);
+        }
+    }
+    output
+}
+
+fn follow_open(info: &FollowLeaseInfo) -> String {
+    let mut output = format!(
+        "OK FOLLOW OPEN {} {} {}",
+        info.token, info.cursor, info.head
+    );
+    if let Some(name) = &info.name {
+        write!(output, " {name}").unwrap();
+    }
+    output
+}
+
+fn follow_ack(info: FollowLeaseInfo) -> String {
+    format!("OK FOLLOW ACK {} {}", info.token, info.cursor)
+}
+
+fn follow_list(entries: Vec<FollowLeaseInfo>) -> String {
+    let mut output = format!("OK FOLLOW LIST {}", entries.len());
+    for entry in entries {
+        write!(
+            output, " {}:{}:{}",
+            entry.token, entry.cursor, entry.delivered
+        )
+        .unwrap();
+        if let Some(name) = entry.name {
+            write!(output, ":{name}").unwrap();
+        }
     }
     output
 }

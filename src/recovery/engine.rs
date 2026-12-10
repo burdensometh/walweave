@@ -63,7 +63,7 @@ pub struct VerifyReport {
 
 pub struct Engine {
     root: PathBuf,
-    segments_directory: PathBuf,
+    pub(super) segments_directory: PathBuf,
     pub(super) views: ViewIndex,
     writer: Mutex<Writer>,
     pub(super) control: Control,

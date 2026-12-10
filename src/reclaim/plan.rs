@@ -50,10 +50,11 @@ pub(crate) struct Selected {
 pub(crate) fn estimate(
     index: &Index,
     snapshots: &BTreeSet<u64>,
+    follow_cursors: &BTreeSet<u64>,
     files: Vec<SegmentInfo>,
     active: Option<u64>,
 ) -> Result<Selected> {
-    let retained = index.compact(snapshots);
+    let retained = index.compact(snapshots, follow_cursors);
     account(&retained, index.stats().versions, files, active)
 }
 

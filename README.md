@@ -48,10 +48,52 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 | `STATS`, `RUNS`, `SEGMENTS` | Counters, immutable runs and value files |
 | `SEGMENT id offset n` | Physical frame metadata at or after an inclusive offset |
 | `VERIFY` | Read every indexed value and check its physical owner and payload checksum |
+| `FOLLOW ...` | Resumable ordered commit feed with acknowledgement pins and explicit gap errors (see [Follow feed](#follow-feed-resumable-commit-replay)) |
 
 A view is `latest` (default) or an active read token. Scan and multi-get return at most 16 MiB of decoded value bytes, plus bounded metadata. `SCAN` entries have the form `key:version:bytes`. `HISTORY` entries have the form `version:segment:offset:length:checksum` or `version:-`. `PLAN` segment entries have the form `id:physical:referenced:pinned:reclaimable:references:active`, in segment order.
 
 `put-file --socket PATH KEY_HEX FILE` sends a local value file. `get-file --socket PATH KEY_HEX FILE [view] [--replace]` writes a confirmed value using a temporary file and atomic publication. `batch-file --socket PATH MANIFEST` accepts UTF-8 lines of `PUT KEY_HEX VALUE_PATH` or `DELETE KEY_HEX`. Paths resolve relative to the manifest, and blank lines and lines starting with `#` are ignored. Each manifest is one atomic commit.
+
+## Follow feed (resumable commit replay)
+
+A consumer synchronizing another WalWeave store reads user commits in dense commit-sequence order. Each commit is one atomic `BATCH`-equivalent event: the reply lists every write with its original bytes and every deletion, so a consumer never sees a partial batch.
+
+Two cursor styles are supported.
+
+**Token leases (recommended for a disconnecting consumer).** Tokens are connection-independent and live for the life of the running server, exactly like `OPEN` snapshot tokens:
+
+```sh
+"$ww" call --socket "$s" FOLLOW OPEN 0                 # OK FOLLOW OPEN 1 0 12
+"$ww" call --socket "$s" FOLLOW NEXT 1                  # OK FOLLOW COMMIT 1 2 61 <hex> 62 -
+"$ww" call --socket "$s" FOLLOW ACK 1 1                # OK FOLLOW ACK 1 1
+"$ww" call --socket "$s" FOLLOW NEXT 1 8              # OK FOLLOW PAGE n cursor head ...
+"$ww" call --socket "$s" FOLLOW LIST                   # OK FOLLOW LIST 1 1:1:1
+"$ww" call --socket "$s" FOLLOW STATUS                # OK FOLLOW STATUS sequence=12 leases=1
+"$ww" call --socket "$s" FOLLOW CLOSE 1
+```
+
+- `FOLLOW OPEN [cursor] [name]` creates a lease positioned at the last acknowledged sequence (default `0`). A stable `name` resumes the same server-side lease when opened again. The reply is `OK FOLLOW OPEN token cursor head [name]`.
+- `FOLLOW NEXT token [limit]` returns the next commit after the lease's acknowledged cursor. With the default limit of one the reply is `OK FOLLOW COMMIT sequence count key value ...`, using the same change encoding as `BATCH` (`KEY_HEX VALUE_HEX`, `KEY_HEX _` for an empty value, `KEY_HEX -` for a deletion). With a larger limit it returns `OK FOLLOW PAGE commits cursor head` followed by per-commit `sequence count` frames (at most 64 commits / 16 MiB of decoded values per page; a single commit is always served whole). `OK FOLLOW EMPTY token cursor head` means the cursor is at the current head.
+- A fetch does **not** advance the cursor. After durably processing the event the consumer sends `FOLLOW ACK token [sequence]` (without a sequence it acknowledges the last delivered commit). If the connection drops after a reply but before the ACK, reconnecting with the same token and calling `FOLLOW NEXT` redelivers the first unacknowledged commit: at-least-once delivery in strict commit order.
+- `FOLLOW CLOSE token` releases the lease. `FOLLOW LIST` prints `token:cursor:delivered` entries (with `:name` for named leases); `FOLLOW STATUS` prints the head sequence and lease count.
+
+**Cursor-only form.** `FOLLOW <cursor>` (a bare decimal sequence) returns the single commit immediately after the cursor with the same `COMMIT` encoding, or `OK FOLLOW UPTO_DATE cursor head` when caught up. The cursor is the consumer's checkpoint, so this form checkpoints an implicit `default` follow cursor (the high-water mark of cursors presented) and participates in the same retention pinning. It is the simplest wire-level loop: persist the returned commit sequence, reconnect, and ask for `FOLLOW <sequence>`.
+
+**Retention and the gap rule.** A follow cursor `C` pins every version produced by commits with sequence greater than `C` during compaction: `COMPACT` and the compaction inside `CLEAN` retain those versions, and `PLAN`/`CLEAN` account their physical bytes as pinned, so segments holding unacknowledged commit bytes are not removed (and referenced records that do move are relocated with verified identity and the index is updated). Physical follow reads hold the same segment-file guard as point reads. Consequently the exact bytes of an unacknowledged commit remain available even after later commits overwrite the same keys and cleaning reclaims other segments; relocation preserves size and checksum and the follow reader resolves the current owner.
+
+If a requested cursor is outside the retained range — its commit frame or its value owner was already reclaimed with no pin covering it — the server replies one line `ERR gap <message>` (protocol code `gap`). The feed never skips the missing commit and never jumps to the latest sequence; the consumer must resynchronize from a snapshot, backup, or fresh baseline. Library users receive `walweave::Error::Gap` with `code() == "gap"`.
+
+**Reference CLI.** `walweave follow` is a resumable consumer over the same protocol:
+
+```sh
+"$ww" follow --socket "$s" --cursor store-work/follow.cursor --once
+"$ww" follow --socket "$s" --cursor store-work/follow.cursor --max-commits 100 --poll-ms 200
+"$ww" follow --socket "$s" --from 0 --name warehouse-sync --format wire
+```
+
+Without `--once` it polls the head and streams forever; `--once` fetches and acknowledges one commit (or exits quietly at the head), and `--max-commits N` stops after N commits. The cursor file stores the last acknowledged sequence and is replaced atomically after each ACK. Default output is TSV, one row per mutation: `event\tsequence\tP|D\tKEY_HEX\tPAYLOAD`, where `PAYLOAD` is the value hex, `-` for a deletion, and empty for a zero-length put. `--format wire` prints the raw protocol reply. A `gap` reply terminates the command with a nonzero exit status.
+
+The library API is available as `walweave::follow::{FollowEvent, FollowPage, FollowLeaseInfo}` and `Engine::follow_open / follow_next / follow_ack / follow_close / follow_list / follow_status / follow_cursor / follow_after`.
 
 ## On-disk behavior
 
@@ -81,7 +123,10 @@ Audit compares on-disk files with the reconstructed index and reports read owner
 cargo test --offline --locked
 cargo build --release --offline --locked
 python3 -B scripts/smoke.py --binary target/release/walweave
+python3 -B scripts/follow_smoke.py --binary target/release/walweave
 ```
+
+`scripts/follow_smoke.py` drives the socket protocol over fresh connections (real reconnects), verifies ordered batch replay with writes and deletes, the pin-until-ack guarantee through overwrite/compaction/cleaning, the explicit `ERR gap` result past retention, and the `walweave follow` cursor-file CLI.
 
 A release image can be built with `docker build -t walweave:local .`. Override `RUST_IMAGE` and `RUNTIME_IMAGE` with frozen tags or digests. A single service instance holds the directory lock. It has no database dependency and can run with Docker networking disabled. Example invocation:
 

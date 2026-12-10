@@ -15,6 +15,8 @@ pub(super) const HELP: &str = concat!(
     "walweave put-file --socket PATH KEY_HEX VALUE_PATH\n",
     "walweave get-file --socket PATH KEY_HEX OUTPUT_PATH [latest|SNAPSHOT] [--replace]\n",
     "walweave batch-file --socket PATH MANIFEST_PATH\n",
+    "walweave follow --socket PATH [--cursor FILE] [--from SEQ] [--name NAME] \\\n",
+    "                [--once] [--max-commits N] [--poll-ms MS] [--format tsv|wire]\n",
     "walweave audit --db DIR [--max-findings N] [--journal-frames N] [--output text|tsv]\n",
     "walweave trace --db DIR KEY_HEX [--limit N]\n",
     "walweave backup --db DIR --archive FILE\n",
@@ -58,6 +60,17 @@ pub(super) enum ClientMode {
         replace: bool,
     },
     BatchFile(PathBuf),
+    Follow(FollowSettings),
+}
+
+pub(super) struct FollowSettings {
+    pub(super) cursor_file: Option<PathBuf>,
+    pub(super) from: u64,
+    pub(super) name: Option<String>,
+    pub(super) once: bool,
+    pub(super) max_commits: Option<u64>,
+    pub(super) poll_millis: u64,
+    pub(super) wire_format: bool,
 }
 
 struct Arguments {
@@ -119,7 +132,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> 
     let command = args.text("command")?;
     let action = match command.as_str() {
         "serve" => Action::Serve(parse_server(&mut args)?),
-        "call" | "pipe" | "put-file" | "get-file" | "batch-file" => {
+        "call" | "pipe" | "put-file" | "get-file" | "batch-file" | "follow" => {
             Action::Client(parse_client(&mut args, &command)?)
         }
         "audit" => Action::Offline(parse_audit(&mut args)?),
@@ -195,9 +208,46 @@ fn parse_client(args: &mut Arguments, command: &str) -> Result<ClientSettings> {
             ClientMode::GetFile { key, path, view, replace }
         }
         "batch-file" => ClientMode::BatchFile(args.path("batch manifest path")?),
+        "follow" => ClientMode::Follow(parse_follow_options(args)?),
         _ => unreachable!("caller only routes known client commands"),
     };
     Ok(ClientSettings { socket, mode })
+}
+
+fn parse_follow_options(args: &mut Arguments) -> Result<FollowSettings> {
+    let mut cursor_file = None;
+    let mut from = 0u64;
+    let mut name = None;
+    let mut once = false;
+    let mut max_commits = None;
+    let mut poll_millis = 200u64;
+    let mut wire_format = false;
+    while args.values.peek().is_some() {
+        let flag = args.text("follow option")?;
+        match flag.as_str() {
+            "--cursor" => cursor_file = Some(args.path("cursor file")?),
+            "--from" => from = args.integer("initial cursor", 0, u64::MAX)?,
+            "--name" => name = Some(args.text("consumer name")?),
+            "--once" => once = true,
+            "--max-commits" => max_commits = Some(args.integer("maximum commits", 1, 1_000_000)?),
+            "--poll-ms" => poll_millis = args.integer("poll interval milliseconds", 10, 5_000)?,
+            "--format" => match args.text("output format")?.as_str() {
+                "tsv" => wire_format = false,
+                "wire" => wire_format = true,
+                value => return Err(Error::invalid(format!("follow format must be tsv or wire, got {value}"))),
+            },
+            _ => return Err(Error::invalid(format!("unknown follow option {flag}"))),
+        }
+    }
+    Ok(FollowSettings {
+        cursor_file,
+        from,
+        name,
+        once,
+        max_commits,
+        poll_millis,
+        wire_format,
+    })
 }
 
 fn parse_audit(args: &mut Arguments) -> Result<offline::Action> {

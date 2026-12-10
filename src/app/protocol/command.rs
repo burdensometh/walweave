@@ -39,6 +39,22 @@ pub(crate) enum Command {
         after: u64,
         limit: usize,
     },
+    FollowOpen {
+        after: u64,
+        name: Option<String>,
+    },
+    FollowNext {
+        token: u64,
+        limit: usize,
+    },
+    FollowAck {
+        token: u64,
+        sequence: Option<u64>,
+    },
+    FollowClose(u64),
+    FollowList,
+    FollowStatus,
+    FollowOnce(u64),
 }
 
 struct Fields<'a> {
@@ -139,6 +155,55 @@ fn parse_multi_get(fields: &mut Fields<'_>) -> Result<Command> {
     })
 }
 
+fn parse_follow(fields: &mut Fields<'_>) -> Result<Command> {
+    // The first field selects the subcommand. A bare decimal cursor is the
+    // stateless one-commit fetch: `FOLLOW <after>`.
+    let action = fields.need("follow action")?;
+    match action {
+        "OPEN" => {
+            let after = match fields.values.next() {
+                Some(raw) => parse_number(raw, "follow cursor")?,
+                None => 0,
+            };
+            let name = match fields.values.next() {
+                Some(raw) => Some(raw.to_owned()),
+                None => None,
+            };
+            Ok(Command::FollowOpen { after, name })
+        }
+        "NEXT" => {
+            let token = fields.u64("follow token")?;
+            let limit = match fields.values.next() {
+                Some(raw) => {
+                    let number = parse_number(raw, "follow limit")?;
+                    usize::try_from(number).map_err(|_| Error::invalid("invalid follow limit"))?
+                }
+                None => 1,
+            };
+            Ok(Command::FollowNext { token, limit })
+        }
+        "ACK" => {
+            let token = fields.u64("follow token")?;
+            let sequence = match fields.values.next() {
+                Some(raw) => Some(parse_number(raw, "follow acknowledgement sequence")?),
+                None => None,
+            };
+            Ok(Command::FollowAck { token, sequence })
+        }
+        "CLOSE" => Ok(Command::FollowClose(fields.u64("follow token")?)),
+        "LIST" => Ok(Command::FollowList),
+        "STATUS" => Ok(Command::FollowStatus),
+        "ONCE" => Ok(Command::FollowOnce(fields.u64("follow cursor")?)),
+        raw if raw.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Ok(Command::FollowOnce(parse_number(raw, "follow cursor")?))
+        }
+        _ => Err(Error::invalid(
+            "unknown FOLLOW action; use OPEN [cursor] [name], NEXT token [limit], \
+             ACK token [sequence], CLOSE token, LIST, STATUS, or FOLLOW <cursor>",
+        )),
+    }
+}
+
 pub(crate) fn parse(line: &[u8]) -> Result<Command> {
     let input = std::str::from_utf8(line).map_err(|_| Error::invalid("command must be ASCII"))?;
     if !input.is_ascii() || input.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
@@ -184,6 +249,7 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
             after: fields.u64("inclusive byte offset")?,
             limit: fields.usize("segment record limit")?,
         },
+        "FOLLOW" => parse_follow(&mut fields)?,
         _ => return Err(Error::invalid("unknown command")),
     };
     fields.complete()?;
