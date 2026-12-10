@@ -12,6 +12,7 @@ use super::SegmentAudit;
 pub(super) struct PhysicalSurvey {
     pub(super) live_values: usize,
     pub(super) retained_values: usize,
+    pub(super) physical_value_bytes: u64,
     pub(super) segments: Vec<SegmentAudit>,
 }
 
@@ -36,6 +37,7 @@ pub(super) fn survey(
         for (&offset, owner) in &expected {
             missing(findings, file.id, offset, owner);
         }
+        result.physical_value_bytes += segment.referenced_record_bytes + segment.unindexed_record_bytes;
         result.segments.push(segment);
     }
     for (id, absent) in &expected {
@@ -81,7 +83,7 @@ fn inspect_segment(
         file_bytes: file.bytes,
         ..SegmentAudit::default()
     };
-    let scanned = segments.walk(file.id, |position, end, reference, key, version| {
+    let scanned = segments.walk(file.id, |position, end, reference, key, version, stored| {
         result.scanned_to = end;
         match expected.remove(&position) {
             Some(owner) if owner.reference == reference && owner.row.key == key && owner.row.version.sequence == version => {
@@ -90,6 +92,8 @@ fn inspect_segment(
                 } else {
                     result.retained_records += 1;
                 }
+                result.referenced_record_bytes += end - position;
+                result.referenced_payload_bytes += u64::from(stored);
             }
             Some(owner) => {
                 findings.push(FindingKind::WrongReferenceOwner, Some(file.id), position, || {

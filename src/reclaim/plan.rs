@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::index::{Index, Row};
-use crate::value::{Reference, SegmentInfo, SEGMENT_HEADER_BYTES};
+use crate::value::{Reference, Segments};
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +31,8 @@ pub struct CleanReport {
     pub records_relocated: usize,
     pub bytes_removed: u64,
     pub bytes_relocated: u64,
+    /// Physical bytes avoided because a relocation stored smaller payloads.
+    pub bytes_freed: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
 }
@@ -50,27 +52,22 @@ pub(crate) struct Selected {
 pub(crate) fn estimate(
     index: &Index,
     snapshots: &BTreeSet<u64>,
-    files: Vec<SegmentInfo>,
-    active: Option<u64>,
+    segments: &Segments,
 ) -> Result<Selected> {
     let retained = index.compact(snapshots);
-    account(&retained, index.stats().versions, files, active)
+    account(&retained, index.stats().versions, segments)
 }
 
-pub(crate) fn authoritative(
-    index: &Index,
-    files: Vec<SegmentInfo>,
-    active: Option<u64>,
-) -> Result<Selected> {
-    account(index, index.stats().versions, files, active)
+/// Account against the authoritative published index, as used after a
+/// checkpoint when leases may have closed.
+pub(crate) fn authoritative(index: &Index, segments: &Segments) -> Result<Selected> {
+    account(index, index.stats().versions, segments)
 }
 
-fn account(
-    retained: &Index,
-    versions_before: usize,
-    files: Vec<SegmentInfo>,
-    active: Option<u64>,
-) -> Result<Selected> {
+fn account(retained: &Index, versions_before: usize, segments: &Segments) -> Result<Selected> {
+    let files = segments.list()?;
+    let active = segments.active_id();
+    let frames = physical_frames(segments)?;
     let mut rows = BTreeMap::<u64, Vec<Row>>::new();
     let mut weights = BTreeMap::<u64, Weight>::new();
     let mut addresses = BTreeSet::new();
@@ -79,8 +76,17 @@ fn account(
             continue;
         };
         check_unique(&mut addresses, reference)?;
+        let stored = frames
+            .get(&(reference.segment, reference.offset))
+            .copied()
+            .ok_or_else(|| {
+                Error::corrupt(format!(
+                    "no physical frame for segment {} offset {}",
+                    reference.segment, reference.offset
+                ))
+            })?;
         let weight = weights.entry(reference.segment).or_default();
-        let physical = reference.record_bytes(row.key.len());
+        let physical = reference.record_bytes(row.key.len(), stored);
         weight.bytes += physical;
         weight.count += 1;
         if retained.visible(&row.key, retained.sequence()) != Some(row.version.clone()) {
@@ -92,7 +98,7 @@ fn account(
     let mut usage = Vec::with_capacity(files.len());
     for file in files {
         let weight = weights.remove(&file.id).unwrap_or_default();
-        let payload = file.bytes.saturating_sub(SEGMENT_HEADER_BYTES);
+        let payload = file.bytes.saturating_sub(crate::value::SEGMENT_HEADER_BYTES);
         if weight.bytes > payload {
             return Err(Error::corrupt(format!("references exceed segment {} size", file.id)));
         }
@@ -122,6 +128,18 @@ fn account(
         },
         rows,
     })
+}
+
+/// Stored payload lengths for every physical frame, keyed by address.
+pub(crate) fn physical_frames(segments: &Segments) -> Result<BTreeMap<(u64, u64), u32>> {
+    let mut frames = BTreeMap::new();
+    for file in segments.list()? {
+        segments.walk(file.id, |offset, _end, _reference, _key, _version, stored| {
+            frames.insert((file.id, offset), stored);
+            Ok(())
+        })?;
+    }
+    Ok(frames)
 }
 
 fn check_unique(addresses: &mut BTreeSet<(u64, u64)>, reference: Reference) -> Result<()> {

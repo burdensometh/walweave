@@ -178,7 +178,7 @@ impl ViewIndex {
         let mut total = 0;
         for version in versions.iter().flatten() {
             if let Some(reference) = version.reference {
-                total += reference.size as usize;
+                total += reference.payload_len() as usize;
                 if total > MAX_SCAN_BYTES {
                     return Err(Error::limit("multi-get exceeds 16 MiB; request fewer keys"));
                 }
@@ -211,7 +211,7 @@ impl ViewIndex {
         };
         let mut bytes = 0;
         for row in &rows {
-            bytes += row.key.len() + row.version.reference.unwrap().size as usize;
+            bytes += row.key.len() + row.version.reference.unwrap().payload_len() as usize;
             if bytes > MAX_SCAN_BYTES {
                 return Err(Error::limit("scan exceeds 16 MiB; narrow the range or limit"));
             }

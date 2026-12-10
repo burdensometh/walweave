@@ -87,6 +87,11 @@ fn write_text(output: &mut impl Write, audit: &AuditReport) -> io::Result<()> {
         audit.sequence, audit.retained_versions, audit.live_values, audit.retained_values
     )?;
     writeln!(output, "Value files occupy {} bytes", audit.allocated_value_bytes)?;
+    writeln!(
+        output,
+        "Physical value frames occupy {} bytes",
+        audit.physical_value_bytes
+    )?;
     for run in &audit.index_runs {
         writeln!(output, "Run {}: {} rows, {} bytes", run.id, run.rows, run.bytes)?;
     }
@@ -126,10 +131,12 @@ fn text_segment(output: &mut impl Write, file: &SegmentAudit) -> io::Result<()> 
         output,
         concat!(
             "Segment {}: {} bytes, {} current records, {} historical records, ",
-            "{} unindexed records ({} bytes), scanned to {}, complete={}"
+            "{} unindexed records ({} bytes), {} referenced record bytes ({} payload bytes), ",
+            "scanned to {}, complete={}"
         ),
         file.segment, file.file_bytes, file.active_records, file.retained_records,
-        file.unindexed_records, file.unindexed_record_bytes, file.scanned_to, file.complete,
+        file.unindexed_records, file.unindexed_record_bytes, file.referenced_record_bytes,
+        file.referenced_payload_bytes, file.scanned_to, file.complete,
     )
 }
 
@@ -149,6 +156,7 @@ fn write_tsv(output: &mut impl Write, audit: &AuditReport) -> io::Result<()> {
         ("current-values", audit.live_values as u64),
         ("retained-values", audit.retained_values as u64),
         ("allocated-value-bytes", audit.allocated_value_bytes),
+        ("physical-value-bytes", audit.physical_value_bytes),
         ("pending-catalog", u64::from(u8::from(audit.pending_catalog_exists))),
         ("invalid-findings", audit.invalid_findings as u64),
         ("omitted-findings", audit.omitted_findings as u64),
@@ -172,9 +180,10 @@ fn write_tsv(output: &mut impl Write, audit: &AuditReport) -> io::Result<()> {
     }
     for file in &audit.segments {
         writeln!(
-            output, "segment\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            output, "segment\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             file.segment, file.file_bytes, file.active_records, file.retained_records,
-            file.unindexed_records, file.unindexed_record_bytes, file.scanned_to, u8::from(file.complete),
+            file.unindexed_records, file.unindexed_record_bytes, file.referenced_record_bytes,
+            file.referenced_payload_bytes, file.scanned_to, u8::from(file.complete),
         )?;
     }
     for finding in &audit.findings {

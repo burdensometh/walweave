@@ -141,6 +141,12 @@ impl<'a> Decoder<'a> {
         self.raw(length)
     }
 
+    pub(crate) fn rest(&mut self) -> &'a [u8] {
+        let start = self.position;
+        self.position = self.bytes.len();
+        &self.bytes[start..]
+    }
+
     pub(crate) fn done(self) -> Result<()> {
         if self.position != self.bytes.len() {
             return Err(Error::corrupt(format!("trailing bytes in {}", self.label)));
@@ -218,6 +224,7 @@ pub(crate) fn write_frame(
 }
 
 pub(crate) struct Frame {
+    pub(crate) magic: [u8; 4],
     pub(crate) bytes: Vec<u8>,
     pub(crate) checksum: u32,
     pub(crate) end: u64,
@@ -237,6 +244,18 @@ pub(crate) fn read_frame<R: Read + Seek>(
     max: usize,
     label: &str,
 ) -> Result<FrameState> {
+    read_frame_any(reader, &[magic], offset, file_len, max, label)
+}
+
+/// Read a frame whose payload magic may be any of the supplied values.
+pub(crate) fn read_frame_any<R: Read + Seek>(
+    reader: &mut R,
+    magics: &[[u8; 4]],
+    offset: u64,
+    file_len: u64,
+    max: usize,
+    label: &str,
+) -> Result<FrameState> {
     if offset == file_len {
         return Ok(FrameState::End);
     }
@@ -251,7 +270,8 @@ pub(crate) fn read_frame<R: Read + Seek>(
     reader.seek(SeekFrom::Start(offset))?;
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header)?;
-    if header[..4] != magic {
+    let magic: [u8; 4] = header[..4].try_into().unwrap();
+    if !magics.contains(&magic) {
         return Err(Error::corrupt(format!("{label} magic at offset {offset}")));
     }
     let length = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
@@ -274,6 +294,7 @@ pub(crate) fn read_frame<R: Read + Seek>(
         return Err(Error::corrupt(format!("{label} checksum at offset {offset}")));
     }
     Ok(FrameState::Complete(Frame {
+        magic,
         bytes,
         checksum: integrity,
         end: offset + footprint,
@@ -289,6 +310,23 @@ pub(crate) fn require_frame<R: Read + Seek>(
     label: &str,
 ) -> Result<Frame> {
     match read_frame(reader, magic, offset, file_len, max, label)? {
+        FrameState::Complete(frame) => Ok(frame),
+        FrameState::End | FrameState::Torn => Err(Error::corrupt(format!(
+            "{label} missing or truncated at offset {offset}"
+        ))),
+    }
+}
+
+/// Like [`require_frame`] but a frame may carry any of the accepted magics.
+pub(crate) fn require_any_frame<R: Read + Seek>(
+    reader: &mut R,
+    magics: &[[u8; 4]],
+    offset: u64,
+    file_len: u64,
+    max: usize,
+    label: &str,
+) -> Result<Frame> {
+    match read_frame_any(reader, magics, offset, file_len, max, label)? {
         FrameState::Complete(frame) => Ok(frame),
         FrameState::End | FrameState::Torn => Err(Error::corrupt(format!(
             "{label} missing or truncated at offset {offset}"

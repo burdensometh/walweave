@@ -48,6 +48,7 @@ pub fn audit_store(path: impl AsRef<Path>, options: AuditOptions) -> Result<Audi
         unlisted_runs: inventory.unlisted_runs,
         pending_catalog_exists: inventory.pending_catalog_exists,
         allocated_value_bytes: inventory.value_bytes,
+        physical_value_bytes: survey.physical_value_bytes,
         journal_frames: journal_report.frames,
         historical_transactions: journal_report.total,
         segments: survey.segments,

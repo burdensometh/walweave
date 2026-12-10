@@ -145,7 +145,13 @@ fn decode_moves(input: &mut Decoder<'_>) -> Result<Operation> {
         let version = input.u64()?;
         let old = Reference::decode(input)?;
         let new = Reference::decode(input)?;
-        if version == 0 || old == new || old.size != new.size || old.checksum != new.checksum {
+        // A relocation may re-encode the payload, so the checksums differ;
+        // the decoded value length and its version are what must hold.
+        if version == 0
+            || old == new
+            || old.payload_len() != new.payload_len()
+            || old.segment == new.segment
+        {
             return Err(Error::corrupt("invalid journal move"));
         }
         if !identifiers.insert((key.clone(), version)) {

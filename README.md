@@ -55,10 +55,10 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 
 ## On-disk behavior
 
-- `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to.
+- `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to. Frames written by older versions stay readable; relocated cold values may be stored packed (compressed) in a newer segment, and each segment holds a mix without affecting read points.
 - `journal.wal` assigns each user commit or physical relocation a transaction ID. A commit syncs the affected values, syncs its journal frame, publishes its metadata, then replies. A dropped connection around sync leaves an uncertain client outcome. An incomplete trailing frame is removed on operational reopen. A complete frame with a bad checksum is rejected.
 - `index/*.sst` contains immutable sorted version runs. `index/CURRENT` records the ordered runs and the covered journal watermark. Reopen loads the runs, replays later frames and verifies the resulting references. Compaction retains current versions and any older versions selected by open snapshots. History is limited to retained versions.
-- Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncs their new segment, commits the relocation, and then removes the old segment. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed and bytes moved. Durability is scoped to a single filesystem and the OS sync contract.
+- Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncing their new segment, commits the relocation, and then removes the old segment. Relocated payloads are compressed when that makes the frame smaller. Readers keep a guard from reference lookup through physical read, so an open read point and the current view receive their own original bytes even while mixed literal and packed frames coexist. `CLEAN` reports actual file bytes removed, bytes moved, bytes freed by compression and the physical totals before and after. Durability is scoped to a single filesystem and the OS sync contract.
 
 ## Offline operations
 
@@ -71,7 +71,7 @@ Stop the writer before using `audit`, `trace`, or `backup`. These commands take 
 "$ww" restore --archive store-work/database.wwb --db store-work/restored
 ```
 
-Audit compares on-disk files with the reconstructed index and reports read ownership, unindexed physical records, retained files, and incomplete tails. Its exit code is nonzero for invalid findings. Trace lists the immutable run and journal uses of one key and whether each stored reference is still authoritative, historical, or invalid. Backups contain the current catalog, its runs, the journal and value files. Restore validates the archive and its staged database before moving the staged directory into a fresh destination. Use an archive outside the database directory and a destination parent managed by the store operator.
+Audit compares on-disk files with the reconstructed index and reports read ownership, unindexed physical records, retained files, and incomplete tails. It also reports the physical bytes occupied by value frames, separate from the allocated file size. Its exit code is nonzero for invalid findings. Trace lists the immutable run and journal uses of one key and whether each stored reference is still authoritative, historical, or invalid. Backups contain the current catalog, its runs, the journal and value files. Restore validates the archive and its staged database before moving the staged directory into a fresh destination. Use an archive outside the database directory and a destination parent managed by the store operator.
 
 ## Crash rehearsal and testing
 

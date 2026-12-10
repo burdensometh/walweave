@@ -49,6 +49,9 @@ pub struct AuditReport {
     pub unlisted_runs: Vec<u64>,
     pub pending_catalog_exists: bool,
     pub allocated_value_bytes: u64,
+    /// Payload bytes actually present in frame headers, including index
+    /// references and frames whose bytes are otherwise unindexed.
+    pub physical_value_bytes: u64,
     pub journal_frames: Vec<JournalFrame>,
     pub historical_transactions: u64,
     pub segments: Vec<SegmentAudit>,
@@ -113,6 +116,8 @@ pub struct SegmentAudit {
     pub retained_records: usize,
     pub unindexed_records: usize,
     pub unindexed_record_bytes: u64,
+    pub referenced_record_bytes: u64,
+    pub referenced_payload_bytes: u64,
     pub scanned_to: u64,
     pub complete: bool,
 }

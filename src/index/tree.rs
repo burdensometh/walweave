@@ -54,9 +54,11 @@ impl Index {
         }
         let versions = self.keys.entry(row.key).or_default();
         if let Some(older) = versions.insert(version.sequence, version.reference) {
+            // Later runs supersede earlier ones. A relocation may have
+            // re-encoded the same logical value, changing its checksum while
+            // preserving its decoded length.
             match (older, version.reference) {
-                (Some(previous), Some(next))
-                    if previous.size == next.size && previous.checksum == next.checksum => {}
+                (Some(previous), Some(next)) if previous.payload_len() == next.payload_len() => {}
                 _ => return Err(Error::corrupt("inconsistent duplicate version across runs")),
             }
         }

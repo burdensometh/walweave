@@ -1,3 +1,4 @@
+mod compress;
 mod format;
 mod store;
 

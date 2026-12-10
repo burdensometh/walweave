@@ -183,3 +183,88 @@ fn cold_backup_round_trips_live_and_deleted_values() {
     assert_eq!(engine.get(ReadRequest::Latest, b"b").unwrap(), present(1, b"keep"));
     assert_eq!(engine.commit(vec![put(b"c", b"new")]).unwrap(), 3);
 }
+
+#[test]
+fn cleaning_compresses_moved_values_and_keeps_both_read_points() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let pattern = |seed: u8| vec![seed; 1200];
+    let (pin, cold) = (pattern(0x11), pattern(0x22));
+    let snapshot;
+    let freed;
+    {
+        let engine = open(&store);
+        // Segment 0: the version an old read point will retain.
+        engine.commit(vec![put(b"pin", &pin)]).unwrap();
+        engine.rotate().unwrap();
+        snapshot = engine.open_snapshot().unwrap();
+        // Segment 1: a newer pin value, later overwritten.
+        engine.commit(vec![put(b"pin", &pin)]).unwrap();
+        engine.rotate().unwrap();
+        // Segment 2: a live cold value sharing its segment with dead bytes.
+        engine.commit(vec![put(b"cold", &cold), put(b"junk", b"first")]).unwrap();
+        engine.rotate().unwrap();
+        // Segment 3: overwrites the junk record, leaving space to reclaim.
+        engine.commit(vec![put(b"junk", b"second")]).unwrap();
+
+        let report = engine.clean(5).unwrap();
+        assert!(report.segments_removed >= 1, "{report:?}");
+        assert!(report.bytes_after < report.bytes_before, "{report:?}");
+        assert!(report.bytes_freed > 0, "{report:?}");
+        freed = report.bytes_freed;
+        assert_eq!(
+            engine.get(ReadRequest::Snapshot(snapshot.token), b"pin").unwrap(),
+            present(1, &pin)
+        );
+        assert_eq!(engine.get(ReadRequest::Latest, b"pin").unwrap(), present(2, &pin));
+        assert_eq!(engine.get(ReadRequest::Latest, b"cold").unwrap(), present(3, &cold));
+        let history = engine.history(ReadRequest::Latest, b"cold", 1).unwrap();
+        assert!(history[0].reference.unwrap().packed());
+    }
+    assert!(freed > 0);
+    let reopened = open(&store);
+    assert_eq!(reopened.get(ReadRequest::Latest, b"pin").unwrap(), present(2, &pin));
+    assert_eq!(reopened.get(ReadRequest::Latest, b"cold").unwrap(), present(3, &cold));
+    assert_eq!(reopened.get(ReadRequest::Latest, b"junk").unwrap(), present(4, b"second"));
+    // The snapshot held during cleaning retains pin version 1 in addition to
+    // the three current values.
+    assert_eq!(reopened.verify().unwrap().references, 4);
+    drop(reopened);
+    let audit = audit_store(&store, AuditOptions::default()).unwrap();
+    assert_eq!(audit.invalid_findings, 0);
+    assert!(audit.physical_value_bytes > 0);
+    assert!(audit.physical_value_bytes < audit.allocated_value_bytes);
+}
+
+#[test]
+fn reopen_reads_mixed_literal_and_packed_segments_after_interrupt() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let pattern = |seed: u8| vec![seed; 1200];
+    let cold = pattern(0x33);
+    let relocated;
+    {
+        let engine = open(&store);
+        engine.commit(vec![put(b"cold", &cold), put(b"junk", b"first")]).unwrap();
+        engine.rotate().unwrap();
+        engine.commit(vec![put(b"junk", b"second")]).unwrap();
+        // The store is dropped without a further checkpoint; the durable
+        // relocation journal frame must carry the packed copy.
+        let report = engine.clean(5).unwrap();
+        assert!(report.segments_removed >= 1);
+        relocated = engine.history(ReadRequest::Latest, b"cold", 1).unwrap();
+    }
+    let engine = open(&store);
+    assert_eq!(engine.get(ReadRequest::Latest, b"cold").unwrap(), present(1, &cold));
+    assert_eq!(engine.get(ReadRequest::Latest, b"junk").unwrap(), present(2, b"second"));
+    let history = engine.history(ReadRequest::Latest, b"cold", 1).unwrap();
+    assert_eq!(relocated[0].reference, history[0].reference);
+    assert!(history[0].reference.unwrap().packed());
+    assert_eq!(engine.verify().unwrap().references, 2);
+    drop(engine);
+    let audit = audit_store(&store, AuditOptions::default()).unwrap();
+    assert_eq!(audit.invalid_findings, 0);
+    assert!(audit.physical_value_bytes < audit.allocated_value_bytes);
+}
+
+

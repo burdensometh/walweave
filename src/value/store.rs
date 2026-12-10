@@ -4,13 +4,23 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::codec::{
-    checksum, number_from_filename, open_new, read_frame, require_frame, sync_dir, write_frame,
-    FrameState,
+    checksum, number_from_filename, open_new, read_frame_any, require_any_frame, sync_dir,
+    write_frame, Frame, FrameState,
 };
 use crate::{Error, Result};
 
-use super::format::{Record, MAX_RECORD_BYTES, RECORD_MAGIC};
+use super::format::{Record, StoredValue, MAX_RECORD_BYTES, PACKED_RECORD_MAGIC, RECORD_MAGIC};
 use super::{Reference, SegmentRecord};
+
+const RECORD_MAGICS: [[u8; 4]; 2] = [RECORD_MAGIC, PACKED_RECORD_MAGIC];
+
+fn packed_magic(packed: bool) -> [u8; 4] {
+    if packed { PACKED_RECORD_MAGIC } else { RECORD_MAGIC }
+}
+
+fn record_kind(frame: &Frame) -> bool {
+    frame.magic == PACKED_RECORD_MAGIC
+}
 
 const SEGMENT_MAGIC: [u8; 8] = *b"WWSEG001";
 const SUFFIX: &str = ".vlog";
@@ -26,6 +36,12 @@ struct Active {
     id: u64,
     length: u64,
     file: File,
+}
+
+/// A freshly appended record: its reference plus the payload bytes stored.
+pub(crate) struct Appended {
+    pub(crate) reference: Reference,
+    pub(crate) stored_len: u32,
 }
 
 pub struct Segments {
@@ -123,7 +139,24 @@ impl Segments {
     }
 
     pub(crate) fn append(&mut self, key: &[u8], version: u64, bytes: &[u8]) -> Result<Reference> {
-        let record = Record { key, version, bytes }.encode()?;
+        let value = StoredValue::literal(bytes.to_vec());
+        Ok(self.append_stored(key, version, &value)?.reference)
+    }
+
+    /// Re-store a value, choosing compression for its payload. Used when cold
+    /// values are moved during cleaning.
+    pub(crate) fn append_compressed(
+        &mut self,
+        key: &[u8],
+        version: u64,
+        bytes: &[u8],
+    ) -> Result<Appended> {
+        let value = StoredValue::compressed(bytes.to_vec());
+        self.append_stored(key, version, &value)
+    }
+
+    fn append_stored(&mut self, key: &[u8], version: u64, value: &StoredValue) -> Result<Appended> {
+        let record = Record::encode(key, version, value)?;
         let length = record.len() as u64 + crate::codec::FRAME_OVERHEAD;
         let rotate = match &self.active {
             None => true,
@@ -137,16 +170,15 @@ impl Segments {
         }
         let active = self.active.as_mut().expect("rotation installs active segment");
         let offset = active.length;
-        let status = write_frame(&mut active.file, RECORD_MAGIC, &record)?;
+        let magic = if value.packed { PACKED_RECORD_MAGIC } else { RECORD_MAGIC };
+        let status = write_frame(&mut active.file, magic, &record)?;
         active.length += length;
         if let std::collections::btree_map::Entry::Vacant(entry) = self.dirty.entry(active.id) {
             entry.insert(active.file.try_clone()?);
         }
-        Ok(Reference {
-            segment: active.id,
-            offset,
-            size: bytes.len() as u32,
-            checksum: status,
+        Ok(Appended {
+            reference: Reference::new(active.id, offset, value.payload_len(), status, value.packed),
+            stored_len: value.encoded_len(),
         })
     }
 
@@ -190,38 +222,78 @@ impl Segments {
         Ok(file)
     }
 
-    pub fn read_at(
-        directory: &Path,
-        reference: Reference,
-        key: &[u8],
-        version: u64,
-    ) -> Result<Vec<u8>> {
+    fn read_frame_at(directory: &Path, reference: Reference) -> Result<Frame> {
         let mut file = Self::checked_file(directory, reference.segment)?;
         let length = file.metadata()?.len();
         let label = format!("segment {}", reference.segment);
         if reference.offset < SEGMENT_HEADER_BYTES {
             return Err(Error::corrupt(format!("{label} reference points inside header")));
         }
-        let frame = require_frame(
+        let frame = require_any_frame(
             &mut file,
-            RECORD_MAGIC,
+            &RECORD_MAGICS,
             reference.offset,
             length,
             MAX_RECORD_BYTES,
             &label,
         )?;
-        let record = Record::decode(&frame.bytes)?;
-        if reference.checksum != frame.checksum
-            || record.bytes.len() != reference.size as usize
-            || record.version != version
-            || record.key != key
-        {
+        if frame.magic != packed_magic(reference.packed()) {
             return Err(Error::corrupt(format!(
-                "{label} reference identity at offset {}",
+                "{label} record kind at offset {} does not match its reference",
                 reference.offset
             )));
         }
-        Ok(record.bytes.to_vec())
+        Ok(frame)
+    }
+
+    /// Verify that the frame at this address belongs to the expected owner
+    /// and carries the expected stored payload size.
+    fn check_identity(
+        reference: Reference,
+        frame: &Frame,
+        record: &Record<'_>,
+        key: &[u8],
+        version: u64,
+    ) -> Result<()> {
+        if reference.checksum != frame.checksum
+            || record.key != key
+            || record.version != version
+            || record.packed != reference.packed()
+            || record.logical != reference.payload_len() as usize
+        {
+            return Err(Error::corrupt(format!(
+                "segment {} reference identity at offset {}",
+                reference.segment, reference.offset
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_at(
+        directory: &Path,
+        reference: Reference,
+        key: &[u8],
+        version: u64,
+    ) -> Result<Vec<u8>> {
+        let frame = Self::read_frame_at(directory, reference)?;
+        let record = Record::decode(&frame.bytes, record_kind(&frame))?;
+        Self::check_identity(reference, &frame, &record, key, version)?;
+        record.bytes()
+    }
+
+    /// Read a value together with the payload byte count its frame currently
+    /// stores, so relocation accounting can report the source footprint.
+    pub(crate) fn read_stored_at(
+        directory: &Path,
+        reference: Reference,
+        key: &[u8],
+        version: u64,
+    ) -> Result<(Vec<u8>, u32)> {
+        let frame = Self::read_frame_at(directory, reference)?;
+        let record = Record::decode(&frame.bytes, record_kind(&frame))?;
+        Self::check_identity(reference, &frame, &record, key, version)?;
+        let bytes = record.bytes()?;
+        Ok((bytes, record.stored.len() as u32))
     }
 
     pub(crate) fn remove(&mut self, id: u64) -> Result<u64> {
@@ -245,9 +317,9 @@ impl Segments {
         let mut records = Vec::new();
         let mut offset = SEGMENT_HEADER_BYTES;
         while records.len() < limit {
-            let frame = match read_frame(
+            let frame = match read_frame_any(
                 &mut file,
-                RECORD_MAGIC,
+                &RECORD_MAGICS,
                 offset,
                 length,
                 MAX_RECORD_BYTES,
@@ -257,14 +329,15 @@ impl Segments {
                 FrameState::Complete(frame) => frame,
             };
             if offset >= after {
-                let record = Record::decode(&frame.bytes)?;
+                let record = Record::decode(&frame.bytes, record_kind(&frame))?;
                 records.push(SegmentRecord {
-                    reference: Reference {
-                        segment: id,
+                    reference: Reference::new(
+                        id,
                         offset,
-                        size: record.bytes.len() as u32,
-                        checksum: frame.checksum,
-                    },
+                        record.logical as u32,
+                        frame.checksum,
+                        record.packed,
+                    ),
                     key: record.key.to_vec(),
                     version: record.version,
                 });
@@ -274,19 +347,22 @@ impl Segments {
         Ok(records)
     }
 
+    /// Visit each complete frame in a sealed or active segment. The callback
+    /// receives the frame offset, end offset, decoded reference, owner key,
+    /// version and the payload byte count physically stored in the frame.
     pub(crate) fn walk(
         &self,
         id: u64,
-        mut visit: impl FnMut(u64, u64, Reference, &[u8], u64) -> Result<()>,
+        mut visit: impl FnMut(u64, u64, Reference, &[u8], u64, u32) -> Result<()>,
     ) -> Result<(u64, bool)> {
         let mut file = Self::checked_file(&self.directory, id)?;
         let length = file.metadata()?.len();
         let label = format!("segment {id}");
         let mut offset = SEGMENT_HEADER_BYTES;
         loop {
-            let frame = match read_frame(
+            let frame = match read_frame_any(
                 &mut file,
-                RECORD_MAGIC,
+                &RECORD_MAGICS,
                 offset,
                 length,
                 MAX_RECORD_BYTES,
@@ -296,14 +372,22 @@ impl Segments {
                 FrameState::Torn => return Ok((offset, false)),
                 FrameState::Complete(frame) => frame,
             };
-            let record = Record::decode(&frame.bytes)?;
-            let reference = Reference {
-                segment: id,
+            let record = Record::decode(&frame.bytes, record_kind(&frame))?;
+            let reference = Reference::new(
+                id,
                 offset,
-                size: record.bytes.len() as u32,
-                checksum: frame.checksum,
-            };
-            visit(offset, frame.end, reference, record.key, record.version)?;
+                record.logical as u32,
+                frame.checksum,
+                record.packed,
+            );
+            visit(
+                offset,
+                frame.end,
+                reference,
+                record.key,
+                record.version,
+                record.stored.len() as u32,
+            )?;
             offset = frame.end;
         }
     }

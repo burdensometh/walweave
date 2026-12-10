@@ -66,12 +66,7 @@ impl Engine {
         let writer = self.writer()?;
         self.health.ensure()?;
         let state = self.views.read()?;
-        let selection = estimate(
-            &state.index,
-            &state.views(),
-            writer.segments.list()?,
-            writer.segments.active_id(),
-        )?;
+        let selection = estimate(&state.index, &state.views(), &writer.segments)?;
         Ok(selection.plan)
     }
 
@@ -89,7 +84,7 @@ impl Engine {
             let state = self.views.read()?;
             // A lease can close after its version entered the durable run.
             // Space reclamation uses the run's entire published reference set.
-            authoritative(&state.index, writer.segments.list()?, writer.segments.active_id())?
+            authoritative(&state.index, &writer.segments)?
         };
         let mut report = CleanReport {
             generation: checkpoint.generation,
@@ -121,7 +116,8 @@ impl Engine {
                 self.control.arrive(Boundary::RelocationWalSynced);
                 self.views.write()?.index.apply(operation)?;
                 report.records_relocated += records;
-                report.bytes_relocated += batch.bytes;
+                report.bytes_relocated += batch.stored_bytes;
+                report.bytes_freed += batch.source_bytes.saturating_sub(batch.stored_bytes);
             }
             {
                 let _readers = self.views.retire()?;

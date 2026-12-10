@@ -61,7 +61,7 @@ pub(super) fn inspect_index(index: &Index, directory: &Path) -> Result<(usize, u
         }
         Segments::read_at(directory, reference, &row.key, row.version.sequence)?;
         references += 1;
-        logical_bytes += u64::from(reference.size);
+        logical_bytes += u64::from(reference.payload_len());
     }
     Ok((references, logical_bytes))
 }

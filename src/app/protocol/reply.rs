@@ -132,7 +132,7 @@ fn history(versions: Vec<Version>) -> String {
     for version in versions {
         write!(output, " {}:", version.sequence).unwrap();
         if let Some(reference) = version.reference {
-            write!(output, "{}:{}:{}:{:08x}", reference.segment, reference.offset, reference.size, reference.checksum).unwrap();
+            write!(output, "{}:{}:{}:{:08x}", reference.segment, reference.offset, reference.payload_len(), reference.checksum).unwrap();
         } else {
             output.push('-');
         }
@@ -157,9 +157,13 @@ fn usage(output: &mut String, entry: &SegmentUsage) {
 
 fn clean(report: CleanReport) -> String {
     format!(
-        "OK CLEAN generation={} removed={} pinned={} pruned={} moved={} removed_bytes={} moved_bytes={} before={} after={}",
+        concat!(
+            "OK CLEAN generation={} removed={} pinned={} pruned={} moved={} ",
+            "removed_bytes={} moved_bytes={} freed_bytes={} before={} after={}"
+        ),
         report.generation, report.segments_removed, report.segments_pinned, report.versions_pruned,
-        report.records_relocated, report.bytes_removed, report.bytes_relocated, report.bytes_before, report.bytes_after,
+        report.records_relocated, report.bytes_removed, report.bytes_relocated,
+        report.bytes_freed, report.bytes_before, report.bytes_after,
     )
 }
 
@@ -202,7 +206,7 @@ fn records(records: Vec<SegmentRecord>) -> String {
     for record in records {
         write!(
             output, " {}:{}:{}:{:08x}:",
-            record.reference.offset, record.version, record.reference.size, record.reference.checksum,
+            record.reference.offset, record.version, record.reference.payload_len(), record.reference.checksum,
         ).unwrap();
         field(&mut output, &record.key);
     }

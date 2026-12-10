@@ -56,7 +56,7 @@ fn format_ref(reference: Option<Reference>) -> String {
             "{}:{}:{}:{:08x}",
             reference.segment,
             reference.offset,
-            reference.size,
+            reference.payload_len(),
             reference.checksum,
         ),
         None => "-".to_string(),
