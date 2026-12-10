@@ -7,6 +7,7 @@ use crate::index::{Index, IndexStats, Row, Version};
 use crate::value::Segments;
 use crate::{validate_key, Error, Result};
 
+use super::points::Points;
 use super::registry::{Registry, Snapshot};
 
 pub const MAX_SCAN_ITEMS: usize = 1024;
@@ -51,6 +52,7 @@ pub struct ScanRequest {
 pub(crate) struct ViewIndex {
     pub(crate) state: RwLock<State>,
     files: RwLock<()>,
+    points: Points,
 }
 
 pub(crate) struct State {
@@ -72,11 +74,12 @@ impl State {
 }
 
 impl ViewIndex {
-    pub(crate) fn new(index: Index) -> Self {
-        Self {
-            state: RwLock::new(State { index, leases: Registry::default() }),
+    pub(crate) fn new(index: Index, points: Points, saved: Vec<(Vec<u8>, u64)>) -> Result<Self> {
+        Ok(Self {
+            state: RwLock::new(State { index, leases: Registry::restored(saved)? }),
             files: RwLock::new(()),
-        }
+            points,
+        })
     }
 
     pub(crate) fn read(&self) -> Result<RwLockReadGuard<'_, State>> {
@@ -101,12 +104,53 @@ impl ViewIndex {
         state.leases.open(sequence)
     }
 
+    /// Save the current sequence under a durable name. The name becomes
+    /// readable only after the catalogue is synced, so a crash never leaves a
+    /// name that the store cannot honour.
+    pub(crate) fn save_named(&self, name: &[u8]) -> Result<Snapshot> {
+        super::validate_name(name)?;
+        let mut state = self.write()?;
+        state.leases.check_new_name(name)?;
+        let sequence = state.index.sequence();
+        let mut entries = state.leases.named_entries();
+        entries.push((name.to_vec(), sequence));
+        self.points.persist(&entries)?;
+        state.leases.save(name, sequence)
+    }
+
     pub(crate) fn close(&self, token: u64) -> Result<()> {
-        self.write()?.leases.close(token)
+        let mut state = self.write()?;
+        let Some(name) = state.leases.name_for_token(token)? else {
+            return state.leases.close(token);
+        };
+        let remaining = state.leases.named_entries_excluding(&name);
+        self.points.persist(&remaining)?;
+        state.leases.close(token)
+    }
+
+    /// Release a durable name. Once persisted, the name can no longer be
+    /// resolved, even after a restart.
+    pub(crate) fn release(&self, name: &[u8]) -> Result<()> {
+        super::validate_name(name)?;
+        let mut state = self.write()?;
+        if !state.leases.has_name(name) {
+            return Err(Error::Missing(format!(
+                "read point {} is not saved",
+                String::from_utf8_lossy(name)
+            )));
+        }
+        let remaining = state.leases.named_entries_excluding(name);
+        self.points.persist(&remaining)?;
+        state.leases.release_name(name)
     }
 
     pub(crate) fn leases(&self) -> Result<Vec<Snapshot>> {
         Ok(self.read()?.leases.list())
+    }
+
+    /// Local token currently bound to a durable name.
+    pub(crate) fn token_for_name(&self, name: &[u8]) -> Result<u64> {
+        self.read()?.leases.token_for_name(name)
     }
 
     pub(crate) fn stats(&self) -> Result<(IndexStats, usize, Duration)> {

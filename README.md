@@ -41,7 +41,7 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 | `MULTIGET n key... [view]` | One sequence and ordered results. Each result is `-`, `d:version`, or `v:version:bytes` |
 | `SCAN start end n [view]` | Live keys in byte order, inclusive start and exclusive end. Use `*` on either side for an open bound |
 | `HISTORY key n [view]` | Retained versions in descending sequence order with value references or tombstones |
-| `OPEN`, `CLOSE token`, `SNAPSHOTS` | Create, release or list live read points |
+| `OPEN`, `SAVE name`, `CLOSE token`, `RELEASE name`, `SNAPSHOTS` | Create a token, save a durable name, release a token or name, or list live read points. `OPEN name` also saves a durable name |
 | `FLUSH`, `COMPACT` | Publish a delta run or merge retained rows into one immutable run |
 | `ROTATE` | Start a new active value segment |
 | `PLAN`, `CLEAN n` | Estimate per-segment space or clean up to `n` eligible sealed segments |
@@ -49,7 +49,9 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 | `SEGMENT id offset n` | Physical frame metadata at or after an inclusive offset |
 | `VERIFY` | Read every indexed value and check its physical owner and payload checksum |
 
-A view is `latest` (default) or an active read token. Scan and multi-get return at most 16 MiB of decoded value bytes, plus bounded metadata. `SCAN` entries have the form `key:version:bytes`. `HISTORY` entries have the form `version:segment:offset:length:checksum` or `version:-`. `PLAN` segment entries have the form `id:physical:referenced:pinned:reclaimable:references:active`, in segment order.
+A view is `latest` (default), an active read token, or a durable read point name. Names are 1-128 bytes of hex (spelled `@hex` on the wire so they cannot be confused with numeric tokens); a bare non-numeric word is also accepted as a raw name. Scan and multi-get return at most 16 MiB of decoded value bytes, plus bounded metadata. `SCAN` entries have the form `key:version:bytes`. `HISTORY` entries have the form `version:segment:offset:length:checksum` or `version:-`. `PLAN` segment entries have the form `id:physical:referenced:pinned:reclaimable:references:active`, in segment order.
+
+Named read points are durable: `SAVE name` records the sequence under a name in `points.wp`, and the name, and the keys and bytes visible at that sequence, remain readable after the server is reopened. While a name is saved, `CLEAN` keeps its versions pinned. `RELEASE name` (or `CLOSE token`) removes the name; afterwards the name cannot be read even after a restart, and once no other read point needs them the segments holding only its old values become reclaimable. Saving an existing name is refused with a conflict and leaves the original point readable. `SNAPSHOTS` lists each token, sequence, and, when present, its `@hex` name.
 
 `put-file --socket PATH KEY_HEX FILE` sends a local value file. `get-file --socket PATH KEY_HEX FILE [view] [--replace]` writes a confirmed value using a temporary file and atomic publication. `batch-file --socket PATH MANIFEST` accepts UTF-8 lines of `PUT KEY_HEX VALUE_PATH` or `DELETE KEY_HEX`. Paths resolve relative to the manifest, and blank lines and lines starting with `#` are ignored. Each manifest is one atomic commit.
 
@@ -57,6 +59,7 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 
 - `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to.
 - `journal.wal` assigns each user commit or physical relocation a transaction ID. A commit syncs the affected values, syncs its journal frame, publishes its metadata, then replies. A dropped connection around sync leaves an uncertain client outcome. An incomplete trailing frame is removed on operational reopen. A complete frame with a bad checksum is rejected.
+- `points.wp` records the durable read point names and the sequence each one holds, updated with an atomic rename and directory sync. It is loaded on reopen and included in backups.
 - `index/*.sst` contains immutable sorted version runs. `index/CURRENT` records the ordered runs and the covered journal watermark. Reopen loads the runs, replays later frames and verifies the resulting references. Compaction retains current versions and any older versions selected by open snapshots. History is limited to retained versions.
 - Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncs their new segment, commits the relocation, and then removes the old segment. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed and bytes moved. Durability is scoped to a single filesystem and the OS sync contract.
 

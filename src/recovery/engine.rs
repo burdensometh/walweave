@@ -86,10 +86,11 @@ impl Engine {
             txid: loaded.replay.last_txid,
             segments: loaded.segments,
         };
+        let views = ViewIndex::new(loaded.index, loaded.points, loaded.saved_points)?;
         Ok(Self {
             root: loaded.root,
             segments_directory,
-            views: ViewIndex::new(loaded.index),
+            views,
             writer: Mutex::new(writer),
             control: Control::new(options.stop_at),
             health: Health::initial(),
@@ -130,9 +131,30 @@ impl Engine {
         self.views.open()
     }
 
-    pub fn close_snapshot(&self, token: u64) -> Result<()> {
-        self.views.close(token)
+    /// Create a durable read point at the current sequence under the given
+    /// name. Re-saving an existing name is refused as a conflict.
+    pub fn save_snapshot(&self, name: &[u8]) -> Result<Snapshot> {
+        self.health.ensure()?;
+        self.health.write(|| self.views.save_named(name))
     }
+
+    pub fn close_snapshot(&self, token: u64) -> Result<()> {
+        self.health.ensure()?;
+        self.health.write(|| self.views.close(token))
+    }
+
+    /// Release a durable read point by name. After this it cannot be read,
+    /// even following a reopen.
+    pub fn release_snapshot(&self, name: &[u8]) -> Result<()> {
+        self.health.ensure()?;
+        self.health.write(|| self.views.release(name))
+    }
+
+    /// Local token currently bound to a durable name.
+    pub fn snapshot_token(&self, name: &[u8]) -> Result<u64> {
+        self.views.token_for_name(name)
+    }
+
 
     pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
         self.views.leases()

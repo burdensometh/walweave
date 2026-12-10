@@ -26,7 +26,10 @@ impl Health {
     pub(super) fn write<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
         self.ensure()?;
         let result = operation();
-        if result.is_err() {
+        // Only durability or integrity failures leave the in-memory view
+        // uncertain. Deterministic rejections (invalid, missing, conflict,
+        // limit) leave the store consistent and usable.
+        if result.as_ref().is_err_and(|error| error.is_persistence()) {
             self.uncertain.store(true, Ordering::Release);
         }
         result

@@ -1,29 +1,46 @@
 use std::str::SplitAsciiWhitespace;
 
-use walweave::snapshot::{ReadRequest, ScanRequest, MAX_SCAN_ITEMS};
+use walweave::snapshot::{MAX_NAME_BYTES, MAX_SCAN_ITEMS};
 use walweave::{validate_key, Error, Mutation, Result, MAX_BATCH_BYTES, MAX_KEY_BYTES, MAX_MUTATIONS, MAX_VALUE_BYTES};
 
 use super::decode_hex;
+
+/// A wire-level view. A name is resolved to a token by the reply layer, so
+/// the storage API keeps its small `Copy` read request type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum View {
+    Latest,
+    Token(u64),
+    Named(Vec<u8>),
+}
 
 pub(crate) enum Command {
     Ping,
     Commit(Vec<Mutation>),
     Get {
         key: Vec<u8>,
-        request: ReadRequest,
+        view: View,
     },
     MultiGet {
         keys: Vec<Vec<u8>>,
-        request: ReadRequest,
+        view: View,
     },
-    Scan(ScanRequest),
+    Scan {
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        limit: usize,
+        view: View,
+    },
     History {
         key: Vec<u8>,
-        request: ReadRequest,
+        view: View,
         limit: usize,
     },
     Open,
+    Save(Vec<u8>),
     Close(u64),
+    CloseName(Vec<u8>),
+    Release(Vec<u8>),
     Snapshots,
     Flush,
     Compact,
@@ -70,15 +87,26 @@ impl<'a> Fields<'a> {
         }
     }
 
-    fn view(&mut self) -> Result<ReadRequest> {
+    /// A view is `latest` (default), a numeric token, or a read point name.
+    /// `@`-prefixed text is a hex name; other non-numeric text is a raw name.
+    fn view(&mut self) -> Result<View> {
         let Some(raw) = self.values.next() else {
-            return Ok(ReadRequest::Latest);
+            return Ok(View::Latest);
         };
         if raw == "latest" {
-            Ok(ReadRequest::Latest)
+            Ok(View::Latest)
+        } else if let Some(hex) = raw.strip_prefix('@') {
+            Ok(View::Named(parse_name(hex, true)?))
+        } else if raw.bytes().all(|byte| byte.is_ascii_digit()) && !raw.is_empty() {
+            Ok(View::Token(parse_number(raw, "snapshot token")?))
         } else {
-            Ok(ReadRequest::Snapshot(parse_number(raw, "snapshot token")?))
+            Ok(View::Named(parse_name(raw, false)?))
         }
+    }
+
+    fn name(&mut self, label: &str) -> Result<Vec<u8>> {
+        let raw = self.need(label)?;
+        parse_wire_name(raw)
     }
 
     fn complete(&mut self) -> Result<()> {
@@ -100,6 +128,27 @@ fn parse_key(value: &str) -> Result<Vec<u8>> {
     let raw = decode_hex(value, MAX_KEY_BYTES)?;
     validate_key(&raw)?;
     Ok(raw)
+}
+
+/// A saved name is 1..MAX_NAME_BYTES of arbitrary bytes; with `hex` set the
+/// text decodes from hex, otherwise it is used verbatim.
+fn parse_name(text: &str, hex: bool) -> Result<Vec<u8>> {
+    let name = if hex { decode_hex(text, MAX_NAME_BYTES)? } else { text.as_bytes().to_vec() };
+    walweave::snapshot::validate_name(&name)?;
+    Ok(name)
+}
+
+/// Parse a name given to a command that creates or removes one. A numeric
+/// token is never a valid name, so a raw all-digit word would be unreadable in
+/// a view; require the `@hex` spelling for such names.
+fn parse_wire_name(raw: &str) -> Result<Vec<u8>> {
+    match raw.strip_prefix('@') {
+        Some(hex) => parse_name(hex, true),
+        None if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) => Err(
+            Error::invalid("numeric read point names must use the @hex form so views stay unambiguous"),
+        ),
+        None => parse_name(raw, false),
+    }
 }
 
 fn parse_batch(fields: &mut Fields<'_>) -> Result<Vec<Mutation>> {
@@ -135,7 +184,7 @@ fn parse_multi_get(fields: &mut Fields<'_>) -> Result<Command> {
     }
     Ok(Command::MultiGet {
         keys,
-        request: fields.view()?,
+        view: fields.view()?,
     })
 }
 
@@ -154,21 +203,33 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
         }
         "DELETE" => Command::Commit(vec![Mutation::Delete { key: fields.key()? }]),
         "BATCH" => Command::Commit(parse_batch(&mut fields)?),
-        "GET" => Command::Get { key: fields.key()?, request: fields.view()? },
+        "GET" => Command::Get { key: fields.key()?, view: fields.view()? },
         "MULTIGET" => parse_multi_get(&mut fields)?,
-        "SCAN" => Command::Scan(ScanRequest {
+        "SCAN" => Command::Scan {
             start: fields.range_key("start key or *")?,
             end: fields.range_key("end key or *")?,
             limit: fields.usize("scan limit")?,
             view: fields.view()?,
-        }),
+        },
         "HISTORY" => Command::History {
             key: fields.key()?,
             limit: fields.usize("history limit")?,
-            request: fields.view()?,
+            view: fields.view()?,
         },
-        "OPEN" => Command::Open,
-        "CLOSE" => Command::Close(fields.u64("snapshot token")?),
+        "OPEN" => match fields.values.next() {
+            Some(raw) => Command::Save(parse_wire_name(raw)?),
+            None => Command::Open,
+        },
+        "SAVE" => Command::Save(fields.name("read point name")?),
+        "CLOSE" => {
+            let raw = fields.need("snapshot token or name")?;
+            if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                Command::Close(parse_number(raw, "snapshot token")?)
+            } else {
+                Command::CloseName(parse_wire_name(raw)?)
+            }
+        }
+        "RELEASE" => Command::Release(fields.name("read point name")?),
         "SNAPSHOTS" => Command::Snapshots,
         "FLUSH" => Command::Flush,
         "COMPACT" => Command::Compact,
@@ -187,8 +248,8 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
         _ => return Err(Error::invalid("unknown command")),
     };
     fields.complete()?;
-    if let Command::Scan(request) = &command {
-        if request.limit > MAX_SCAN_ITEMS {
+    if let Command::Scan { limit, .. } = &command {
+        if *limit > MAX_SCAN_ITEMS {
             return Err(Error::invalid("scan limit exceeds 1024"));
         }
     }

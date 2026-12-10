@@ -82,6 +82,9 @@ fn inventory(root: &Path) -> Result<Vec<Member>> {
     let disk = DiskIndex::open_existing(root.join("index"))?;
     let values = Segments::open_existing(root.join("values"))?;
     let mut members = vec![Member::Catalog, Member::Journal];
+    if root.join("points.wp").exists() {
+        members.push(Member::Points);
+    }
     members.extend(disk.catalog().runs.iter().map(|run| Member::Run(run.id)));
     members.extend(values.list()?.into_iter().map(|file| Member::Segment(file.id)));
     Ok(members)

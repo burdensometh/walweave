@@ -67,8 +67,11 @@ pub(super) fn get(
     replace: bool,
 ) -> Result<()> {
     let key = key(key_text)?;
-    if view != "latest" && view.parse::<u64>().is_err() {
-        return Err(Error::invalid("view must be latest or a snapshot token"));
+    if view != "latest"
+        && view.parse::<u64>().is_err()
+        && !walweave::snapshot::validate_name(view.as_bytes()).is_ok()
+    {
+        return Err(Error::invalid("view must be latest, a snapshot token, or a saved read point name"));
     }
     let mut command = String::from("GET ");
     append_hex(&mut command, &key);

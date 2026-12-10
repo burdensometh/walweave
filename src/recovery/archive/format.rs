@@ -16,6 +16,7 @@ const MAX_MEMBER_SIZE: u64 = 1 << 40;
 pub(super) enum Member {
     Catalog,
     Journal,
+    Points,
     Run(u64),
     Segment(u64),
 }
@@ -25,6 +26,7 @@ impl Member {
         match self {
             Self::Catalog => "index/CURRENT".into(),
             Self::Journal => "journal.wal".into(),
+            Self::Points => "points.wp".into(),
             Self::Run(id) => format!("index/{id:020}.sst"),
             Self::Segment(id) => format!("values/{id:020}.vlog"),
         }
@@ -34,6 +36,7 @@ impl Member {
         let (kind, id) = match self {
             Self::Catalog => (1, 0u64),
             Self::Journal => (2, 0u64),
+            Self::Points => (5, 0u64),
             Self::Run(id) => (3, id),
             Self::Segment(id) => (4, id),
         };
@@ -50,6 +53,7 @@ impl Member {
         let member = match header[0] {
             1 if id == 0 => Self::Catalog,
             2 if id == 0 => Self::Journal,
+            5 if id == 0 => Self::Points,
             3 if id > 0 => Self::Run(id),
             4 if id > 0 => Self::Segment(id),
             _ => return Err(Error::corrupt("invalid backup member identifier")),

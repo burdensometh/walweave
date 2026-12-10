@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::codec::{durable_directory, sync_dir};
 use crate::index::{DiskIndex, Index};
+use crate::snapshot::{check_sequences, Points};
 use crate::value::Segments;
 use crate::wal::{Journal, Replay};
 use crate::{Error, Result};
@@ -15,6 +16,8 @@ pub(super) struct Loaded {
     pub(super) index: Index,
     pub(super) journal: Journal,
     pub(super) segments: Segments,
+    pub(super) points: Points,
+    pub(super) saved_points: Vec<(Vec<u8>, u64)>,
     pub(super) replay: Replay,
 }
 
@@ -27,6 +30,7 @@ impl Loaded {
 
         let (mut disk, catalog_exists) = DiskIndex::open(root.join("index"))?;
         let segments = Segments::open(root.join("values"), target)?;
+        let (points, saved_points) = Points::open(&root)?;
         let mut journal = Journal::open(&root.join("journal.wal"), !catalog_exists)?;
         let mut index = disk.load()?;
         let replay = journal.replay(disk.catalog().wal_offset, disk.catalog().txid, |entry| {
@@ -39,9 +43,10 @@ impl Loaded {
             disk.initialize()?;
             sync_dir(&root)?;
         }
+        check_sequences(&saved_points, index.sequence())?;
         inspect_index(&index, segments.directory())?;
         journal.adopt(&replay)?;
-        Ok(Self { root, lock, disk, index, journal, segments, replay })
+        Ok(Self { root, lock, disk, index, journal, segments, points, saved_points, replay })
     }
 }
 

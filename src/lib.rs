@@ -55,6 +55,12 @@ impl Error {
     pub fn limit(message: impl Into<String>) -> Self {
         Self::Limit(message.into())
     }
+
+    /// True when the failure may have left on-disk state or the live view
+    /// uncertain. Deterministic rejections are not persistence failures.
+    pub fn is_persistence(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Corrupt(_) | Self::Unavailable(_))
+    }
 }
 
 impl fmt::Display for Error {

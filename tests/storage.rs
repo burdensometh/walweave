@@ -183,3 +183,113 @@ fn cold_backup_round_trips_live_and_deleted_values() {
     assert_eq!(engine.get(ReadRequest::Latest, b"b").unwrap(), present(1, b"keep"));
     assert_eq!(engine.commit(vec![put(b"c", b"new")]).unwrap(), 3);
 }
+
+#[test]
+fn named_read_point_survives_reopen_and_pins_until_released() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let original = vec![9u8; 1200];
+    let replacement = vec![4u8; 1200];
+    let snapshot;
+    {
+        let engine = open(&store);
+        engine.commit(vec![put(b"key", &original)]).unwrap();
+        snapshot = engine.save_snapshot(b"keep").unwrap();
+        assert_eq!(snapshot.sequence, 1);
+        engine.rotate().unwrap();
+        engine.commit(vec![put(b"key", &replacement)]).unwrap();
+        // Duplicate save is rejected and leaves the original point readable.
+        assert!(matches!(engine.save_snapshot(b"keep"), Err(Error::Conflict(_))));
+        assert_eq!(engine.get(ReadRequest::Snapshot(snapshot.token), b"key").unwrap(), present(1, &original));
+        // Cleaning while the name is live keeps its old version.
+        let report = engine.clean(8).unwrap();
+        assert!(report.segments_pinned >= 1);
+        assert_eq!(engine.get(ReadRequest::Snapshot(snapshot.token), b"key").unwrap(), present(1, &original));
+    }
+    let reopened = open(&store);
+    let live = reopened.snapshots().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].name.as_deref(), Some(&b"keep"[..]));
+    assert_eq!(live[0].sequence, 1);
+    assert_eq!(reopened.get(ReadRequest::Snapshot(live[0].token), b"key").unwrap(), present(1, &original));
+    // Duplicate save still rejected after reopen; original remains usable.
+    assert!(matches!(reopened.save_snapshot(b"keep"), Err(Error::Conflict(_))));
+    assert_eq!(reopened.get(ReadRequest::Latest, b"key").unwrap(), present(2, &replacement));
+    // Release forgets the name; its exclusive old files are reclaimed.
+    reopened.release_snapshot(b"keep").unwrap();
+    assert!(matches!(
+        reopened.get(ReadRequest::Snapshot(live[0].token), b"key"),
+        Err(Error::Missing(_))
+    ));
+    let cleaned = reopened.clean(8).unwrap();
+    assert!(cleaned.segments_removed >= 1);
+    assert_eq!(reopened.get(ReadRequest::Latest, b"key").unwrap(), present(2, &replacement));
+    drop(reopened);
+    // A later reopen cannot resolve the released name.
+    let after = open(&store);
+    assert!(after.snapshots().unwrap().is_empty());
+    assert_eq!(after.get(ReadRequest::Latest, b"key").unwrap(), present(2, &replacement));
+}
+
+#[test]
+fn released_name_is_absent_after_reopen() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let value = vec![7u8; 500];
+    {
+        let engine = open(&store);
+        engine.commit(vec![put(b"k", &value)]).unwrap();
+        engine.save_snapshot(b"point").unwrap();
+        engine.commit(vec![put(b"k", b"after")]).unwrap();
+        engine.release_snapshot(b"point").unwrap();
+        assert_eq!(engine.snapshots().unwrap().len(), 0);
+    }
+    let engine = open(&store);
+    assert!(engine.snapshots().unwrap().is_empty());
+    assert_eq!(engine.get(ReadRequest::Latest, b"k").unwrap(), present(2, b"after"));
+}
+
+#[test]
+fn backup_restore_preserves_named_read_points() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let exported = temp.0.join("archive.wwb");
+    let restored = temp.0.join("restored-store");
+    let original = vec![3u8; 900];
+    {
+        let engine = open(&store);
+        engine.commit(vec![put(b"k", &original)]).unwrap();
+        engine.save_snapshot(b"kept").unwrap();
+        engine.commit(vec![put(b"k", b"new")]).unwrap();
+        engine.flush().unwrap();
+    }
+    let report = backup_store(&store, &exported).unwrap();
+    assert!(report.members >= 5);
+    assert_eq!(restore_store(&exported, &restored).unwrap(), report);
+    let engine = open(&restored);
+    let points = engine.snapshots().unwrap();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].name.as_deref(), Some(&b"kept"[..]));
+    assert_eq!(engine.get(ReadRequest::Snapshot(points[0].token), b"k").unwrap(), present(1, &original));
+    assert_eq!(engine.get(ReadRequest::Latest, b"k").unwrap(), present(2, b"new"));
+}
+
+#[test]
+fn empty_store_named_point_reads_absent_then_tracks_writes() {
+    let temp = Temp::new();
+    let store = temp.store();
+    {
+        let engine = open(&store);
+        let empty = engine.save_snapshot(b"empty").unwrap();
+        assert_eq!(empty.sequence, 0);
+        assert_eq!(engine.get(ReadRequest::Snapshot(empty.token), b"k").unwrap(), ValueStatus::Absent);
+        engine.commit(vec![put(b"k", b"v")]).unwrap();
+        assert_eq!(engine.get(ReadRequest::Snapshot(empty.token), b"k").unwrap(), ValueStatus::Absent);
+    }
+    let engine = open(&store);
+    let points = engine.snapshots().unwrap();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].sequence, 0);
+    assert_eq!(engine.get(ReadRequest::Snapshot(points[0].token), b"k").unwrap(), ValueStatus::Absent);
+    assert_eq!(engine.get(ReadRequest::Latest, b"k").unwrap(), present(1, b"v"));
+}

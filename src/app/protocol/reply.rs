@@ -3,11 +3,11 @@ use std::fmt::Write;
 use walweave::index::Version;
 use walweave::reclaim::{CleanReport, SegmentUsage};
 use walweave::recovery::{CheckpointInfo, Engine, StoreStats};
-use walweave::snapshot::{MultiRead, ReadEntry, ValueStatus};
+use walweave::snapshot::{MultiRead, ReadEntry, ReadRequest, ScanRequest, ValueStatus};
 use walweave::value::SegmentRecord;
 use walweave::{Error, Result};
 
-use super::{append_hex, Command};
+use super::{append_hex, Command, View};
 
 pub(crate) struct ErrorReply<'a>(pub(crate) &'a Error);
 
@@ -29,27 +29,78 @@ fn field(output: &mut String, bytes: &[u8]) {
     }
 }
 
+/// Translate a wire-level view into a token view, resolving durable names.
+fn resolve(engine: &Engine, view: &View) -> Result<ReadRequest> {
+    match view {
+        View::Latest => Ok(ReadRequest::Latest),
+        View::Token(token) => Ok(ReadRequest::Snapshot(*token)),
+        View::Named(name) => Ok(ReadRequest::Snapshot(engine.snapshot_token(name)?)),
+    }
+}
+
+/// Names are echoed as `@hex` on the wire so they round-trip exactly.
+fn encode_name(name: &[u8]) -> String {
+    let mut output = String::from("@");
+    append_hex(&mut output, name);
+    output
+}
+
 pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
     match command {
         Command::Ping => Ok(format!("OK PONG {}", std::process::id())),
         Command::Commit(batch) => Ok(format!("OK COMMIT {}", engine.commit(batch)?)),
-        Command::Get { key, request } => Ok(value(engine.get(request, &key)?)),
-        Command::MultiGet { keys, request } => Ok(multi_get(engine.multi_get(request, &keys)?)),
-        Command::Scan(request) => Ok(scan(engine.scan(request)?)),
-        Command::History { key, request, limit } => Ok(history(engine.history(request, &key, limit)?)),
+        Command::Get { key, view } => Ok(value(engine.get(resolve(engine, &view)?, &key)?)),
+        Command::MultiGet { keys, view } => {
+            Ok(multi_get(engine.multi_get(resolve(engine, &view)?, &keys)?))
+        }
+        Command::Scan { start, end, limit, view } => Ok(scan(engine.scan(ScanRequest {
+            view: resolve(engine, &view)?,
+            start,
+            end,
+            limit,
+        })?)),
+        Command::History { key, view, limit } => {
+            Ok(history(engine.history(resolve(engine, &view)?, &key, limit)?))
+        }
         Command::Open => {
             let snapshot = engine.open_snapshot()?;
             Ok(format!("OK SNAPSHOT {} {}", snapshot.token, snapshot.sequence))
+        }
+        Command::Save(name) => {
+            let snapshot = engine.save_snapshot(&name)?;
+            Ok(format!(
+                "OK SNAPSHOT {} {} {}",
+                snapshot.token,
+                snapshot.sequence,
+                encode_name(&name),
+            ))
         }
         Command::Close(token) => {
             engine.close_snapshot(token)?;
             Ok(format!("OK CLOSED {token}"))
         }
+        Command::CloseName(name) => {
+            let token = engine.snapshot_token(&name)?;
+            engine.close_snapshot(token)?;
+            Ok(format!("OK CLOSED {}", encode_name(&name)))
+        }
+        Command::Release(name) => {
+            engine.release_snapshot(&name)?;
+            Ok(format!("OK RELEASED {}", encode_name(&name)))
+        }
         Command::Snapshots => {
             let entries = engine.snapshots()?;
             let mut output = format!("OK SNAPSHOTS {}", entries.len());
             for entry in entries {
-                write!(output, " {}:{}", entry.token, entry.sequence).unwrap();
+                match &entry.name {
+                    Some(name) => {
+                        write!(output, " {}:{}:{}", entry.token, entry.sequence, encode_name(name))
+                            .unwrap();
+                    }
+                    None => {
+                        write!(output, " {}:{}", entry.token, entry.sequence).unwrap();
+                    }
+                }
             }
             Ok(output)
         }
