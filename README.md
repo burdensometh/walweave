@@ -58,6 +58,7 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 - `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to.
 - `journal.wal` assigns each user commit or physical relocation a transaction ID. A commit syncs the affected values, syncs its journal frame, publishes its metadata, then replies. A dropped connection around sync leaves an uncertain client outcome. An incomplete trailing frame is removed on operational reopen. A complete frame with a bad checksum is rejected.
 - `index/*.sst` contains immutable sorted version runs. `index/CURRENT` records the ordered runs and the covered journal watermark. Reopen loads the runs, replays later frames and verifies the resulting references. Compaction retains current versions and any older versions selected by open snapshots. History is limited to retained versions.
+- Each catalog publication atomically replaces `index/CURRENT` and keeps the generation it replaces as `index/CURRENT.prev`. If `CURRENT` is unreadable at open, WalWeave tries that previous generation: it loads every run the previous catalog lists, verifies every referenced value frame, and replays the journal contiguously from the previous watermark so all confirmed writes after that checkpoint — including later overwrites and deletes — are reconstructed. Only after that proof succeeds does it quarantine the damaged `CURRENT` under `index/quarantine/`, publish a repaired generation (previous runs plus a delta run of the replayed rows), remove orphan runs, and continue serving; new commits keep the sequence and transaction counters. If a run or value the old catalog needs is missing, or the journal cannot be replayed to the end of the confirmed chain, open fails with `corrupt`, the store refuses to start, and no file is modified or removed so the scene is preserved. `walweave recover --db DIR` runs the same recovery explicitly and prints the chosen generation, replayed transactions and repair result; on an intact store it prints `OK CATALOG_HEALTHY`.
 - Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncs their new segment, commits the relocation, and then removes the old segment. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed and bytes moved. Durability is scoped to a single filesystem and the OS sync contract.
 
 ## Offline operations
@@ -67,6 +68,7 @@ Stop the writer before using `audit`, `trace`, or `backup`. These commands take 
 ```sh
 "$ww" audit --db store-work/db --journal-frames 8 --output tsv
 "$ww" trace --db store-work/db 61 --limit 60
+"$ww" recover --db store-work/db
 "$ww" backup --db store-work/db --archive store-work/database.wwb
 "$ww" restore --archive store-work/database.wwb --db store-work/restored
 ```

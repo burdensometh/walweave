@@ -16,6 +16,12 @@ use endpoint::Endpoint;
 
 pub(super) fn run(settings: ServerSettings) -> Result<()> {
     let engine = Arc::new(Engine::open(&settings.db, settings.options)?);
+    if let Some(report) = engine.recovery_report() {
+        eprintln!("walweave: catalog recovery: {}", report.detail);
+        if let Some(quarantine) = &report.quarantined_catalog {
+            eprintln!("walweave: damaged catalog preserved at {}", quarantine.display());
+        }
+    }
     let endpoint = Endpoint::bind(&settings.socket)?;
     let (send, receive) = mpsc::sync_channel(settings.workers * 2);
     let receive = Arc::new(Mutex::new(receive));

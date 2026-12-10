@@ -19,6 +19,7 @@ pub(super) const HELP: &str = concat!(
     "walweave trace --db DIR KEY_HEX [--limit N]\n",
     "walweave backup --db DIR --archive FILE\n",
     "walweave restore --archive FILE --db DIR\n",
+    "walweave recover --db DIR\n",
     "walweave boundaries\n",
 );
 
@@ -125,6 +126,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> 
         "audit" => Action::Offline(parse_audit(&mut args)?),
         "trace" => parse_trace(&mut args)?,
         "backup" | "restore" => Action::Offline(parse_archive(&mut args, &command)?),
+        "recover" => Action::Offline(parse_recover(&mut args)?),
         "boundaries" => Action::Boundaries,
         _ => return Err(Error::invalid(format!("unknown command {command}; see --help"))),
     };
@@ -243,6 +245,19 @@ fn parse_archive(args: &mut Arguments, command: &str) -> Result<offline::Action>
         return Ok(offline::Action::Backup { root: db, archive });
     }
     Ok(offline::Action::Restore { archive, destination: db })
+}
+
+fn parse_recover(args: &mut Arguments) -> Result<offline::Action> {
+    let mut root = None;
+    while args.values.peek().is_some() {
+        let flag = args.text("recover option")?;
+        match flag.as_str() {
+            "--db" => root = Some(args.path("data directory")?),
+            _ => return Err(Error::invalid(format!("unknown recover option {flag}"))),
+        }
+    }
+    let root = root.ok_or_else(|| Error::invalid("recover requires --db"))?;
+    Ok(offline::Action::Recover { root })
 }
 
 fn parse_trace(args: &mut Arguments) -> Result<Action> {

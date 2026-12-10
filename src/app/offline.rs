@@ -2,8 +2,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
 use walweave::recovery::{
-    audit_store, backup_store, restore_store, ArchiveReport, AuditFinding, AuditOptions, AuditReport,
-    JournalFrame, SegmentAudit,
+    audit_store, backup_store, recover_store, restore_store, ArchiveReport, AuditFinding,
+    AuditOptions, AuditReport, JournalFrame, SegmentAudit,
 };
 use walweave::{Error, Result};
 
@@ -20,6 +20,9 @@ pub(super) enum Action {
     Restore {
         archive: PathBuf,
         destination: PathBuf,
+    },
+    Recover {
+        root: PathBuf,
     },
 }
 
@@ -59,6 +62,31 @@ pub(super) fn run(action: Action) -> Result<()> {
         }
         Action::Restore { archive, destination } => {
             archive_status(&mut output, "RESTORE", restore_store(archive, destination)?)?;
+        }
+        Action::Recover { root } => {
+            let report = recover_store(root)?;
+            if report.recovered {
+                let quarantine = report
+                    .quarantined_catalog
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "-".into());
+                writeln!(
+                    output,
+                    "OK RECOVER previous_generation={} catalog_generation={} replayed={} sequence={} quarantine={}",
+                    report.previous_generation,
+                    report.catalog_generation,
+                    report.replayed_records,
+                    report.sequence,
+                    quarantine,
+                )?;
+            } else {
+                writeln!(
+                    output,
+                    "OK CATALOG_HEALTHY generation={} sequence={}",
+                    report.catalog_generation, report.sequence
+                )?;
+            }
         }
     }
     output.flush()?;

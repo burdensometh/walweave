@@ -10,7 +10,7 @@ use crate::{Error, Mutation, Result};
 
 use super::control::{Boundary, Control, StopAt};
 use super::health::Health;
-use super::startup::{inspect_index, Loaded};
+use super::startup::{inspect_index, Loaded, RecoveryReport};
 use super::writer::{check_batch, Writer};
 
 pub const MIN_SEGMENT_TARGET: u64 = 4 * 1024;
@@ -70,6 +70,7 @@ pub struct Engine {
     pub(super) health: Health,
     replayed: u64,
     trimmed: u64,
+    recovery: Option<RecoveryReport>,
     _directory_lock: File,
 }
 
@@ -95,8 +96,15 @@ impl Engine {
             health: Health::initial(),
             replayed: loaded.replay.records,
             trimmed: loaded.replay.discarded_tail(),
+            recovery: loaded.recovery,
             _directory_lock: loaded.lock,
         })
+    }
+
+    /// Details of the automatic previous-generation recovery performed while
+    /// opening this engine, or `None` when the current catalog was intact.
+    pub fn recovery_report(&self) -> Option<&RecoveryReport> {
+        self.recovery.as_ref()
     }
 
     pub fn root(&self) -> &Path {

@@ -9,6 +9,7 @@ use crate::{Error, Result};
 use super::{levels, Index, Row};
 
 const CATALOG_FILE: &str = "CURRENT";
+const PREVIOUS_CATALOG_FILE: &str = "CURRENT.prev";
 const STAGING_FILE: &str = "CURRENT.pending";
 const CATALOG_MAGIC: [u8; 4] = *b"WWC1";
 const RUN_SUFFIX: &str = ".sst";
@@ -93,7 +94,7 @@ impl Catalog {
 }
 
 pub(crate) struct Staged {
-    catalog: Catalog,
+    pub(crate) catalog: Catalog,
 }
 
 pub(crate) struct DiskIndex {
@@ -114,6 +115,37 @@ impl DiskIndex {
             return Err(Error::corrupt("index catalog is missing"));
         }
         Ok(disk)
+    }
+
+    /// Build a disk index around an already decoded catalog (used when the current
+    /// catalog is damaged and a retained previous generation is recovered).
+    pub(crate) fn for_catalog(directory: PathBuf, catalog: Catalog) -> Result<Self> {
+        let existing = Self::run_ids(&directory)?;
+        let next_run = existing
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .max(catalog.runs.last().map_or(0, |metadata| metadata.id))
+            .checked_add(1)
+            .ok_or_else(|| Error::limit("run identifier exhausted"))?;
+        Ok(Self { directory, next_run, catalog })
+    }
+
+    /// Read and fully validate a catalog frame at an arbitrary path.
+    pub(crate) fn read_catalog(path: &Path, label: &str) -> Result<Catalog> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::corrupt(format!("{label} is missing")));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let len = file.metadata()?.len();
+        let frame = require_frame(&mut file, CATALOG_MAGIC, 0, len, MAX_CATALOG, label)?;
+        if frame.end != len {
+            return Err(Error::corrupt(format!("{label} has trailing bytes")));
+        }
+        Catalog::decode(&frame.bytes)
     }
 
     fn at_path(directory: PathBuf) -> Result<(Self, bool)> {
@@ -240,9 +272,34 @@ impl DiskIndex {
     }
 
     pub(crate) fn publish(&mut self, staged: Staged) -> Result<()> {
+        // Keep the generation currently being replaced as the proven previous
+        // generation so a damaged newer CURRENT can be rolled back to it.
+        self.preserve_previous()?;
         fs::rename(self.directory.join(STAGING_FILE), self.directory.join(CATALOG_FILE))?;
         sync_dir(&self.directory)?;
         self.catalog = staged.catalog;
+        Ok(())
+    }
+
+    /// Reinstall an already validated catalog as CURRENT without adding a run.
+    pub(crate) fn reinstall(&mut self, catalog: Catalog) -> Result<()> {
+        self.stage_catalog(&catalog)?;
+        self.publish(Staged { catalog })
+    }
+
+    fn preserve_previous(&self) -> Result<()> {
+        let target = self.directory.join(PREVIOUS_CATALOG_FILE);
+        let temporary = self.directory.join(format!("{PREVIOUS_CATALOG_FILE}.tmp"));
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = open_new(&temporary)?;
+        write_frame(&mut file, CATALOG_MAGIC, &self.catalog.encode())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &target)?;
+        sync_dir(&self.directory)?;
         Ok(())
     }
 
