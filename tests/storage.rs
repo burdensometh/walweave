@@ -3,7 +3,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use walweave::recovery::{audit_store, backup_store, restore_store, AuditOptions, Engine, Options};
 use walweave::snapshot::{ReadRequest, ScanRequest, ValueStatus};
@@ -182,4 +183,86 @@ fn cold_backup_round_trips_live_and_deleted_values() {
     assert_eq!(engine.get(ReadRequest::Latest, b"a").unwrap(), ValueStatus::Deleted { version: 2 });
     assert_eq!(engine.get(ReadRequest::Latest, b"b").unwrap(), present(1, b"keep"));
     assert_eq!(engine.commit(vec![put(b"c", b"new")]).unwrap(), 3);
+}
+
+#[test]
+fn live_audit_matches_the_offline_state_it_captured() {
+    let temp = Temp::new();
+    let store = temp.store();
+    {
+        let engine = open(&store);
+        engine.commit(vec![put(b"a", b"one"), put(b"b", b"two")]).unwrap();
+        engine.flush().unwrap();
+        engine.commit(vec![put(b"a", b"three"), delete(b"b")]).unwrap();
+        let live = engine.audit(AuditOptions { max_findings: 16, journal_frames: 8 }).unwrap();
+        assert_eq!(live.sequence, 2);
+        assert_eq!(live.checkpoint_sequence, 1);
+        assert_eq!(live.uncheckpointed_transactions, 1);
+        assert_eq!(live.invalid_findings, 0, "{:?}", live.findings);
+        assert_eq!(live.live_values, 1);
+        assert_eq!(live.retained_values, 2);
+    }
+    let offline = audit_store(&store, AuditOptions { max_findings: 16, journal_frames: 8 }).unwrap();
+    let live = {
+        let engine = open(&store);
+        engine.audit(AuditOptions { max_findings: 16, journal_frames: 8 }).unwrap()
+    };
+    assert_eq!(live.sequence, offline.sequence);
+    assert_eq!(live.last_txid, offline.last_txid);
+    assert_eq!(live.checkpoint_sequence, offline.checkpoint_sequence);
+    assert_eq!(live.live_values, offline.live_values);
+    assert_eq!(live.retained_values, offline.retained_values);
+    assert_eq!(live.segments, offline.segments);
+    assert_eq!(live.invalid_findings, 0);
+}
+
+#[test]
+fn live_audit_reads_held_files_while_commits_and_clean_continue() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let engine = Arc::new(open(&store));
+    for round in 0..6 {
+        let value = vec![round as u8; 4000];
+        engine.commit(vec![put(b"pin", &value), put(b"filler", b"x")]).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.rotate().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let committed = Arc::clone(&committed);
+        std::thread::spawn(move || {
+            let mut count = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                engine.commit(vec![put(b"live", format!("v{count}").as_bytes())]).unwrap();
+                committed.store(count + 1, Ordering::Release);
+                count += 1;
+                if count % 4 == 0 {
+                    engine.flush().unwrap();
+                }
+                if count % 8 == 0 {
+                    engine.clean(4).unwrap();
+                }
+            }
+        })
+    };
+
+    let mut checked = 0;
+    let start_sequence = engine.stats().unwrap().index.sequence;
+    while checked < 40 {
+        let audit = engine.audit(AuditOptions { max_findings: 64, journal_frames: 64 }).unwrap();
+        assert!(audit.sequence >= start_sequence, "{audit:?}");
+        assert_eq!(audit.invalid_findings, 0, "{:?}", audit.findings);
+        assert!(audit.sequence <= engine.stats().unwrap().index.sequence);
+        checked += 1;
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    let final_sequence = engine.stats().unwrap().index.sequence;
+    assert!(final_sequence > start_sequence, "writer made no progress");
+    assert!(committed.load(Ordering::Acquire) > 0);
+    assert!(engine.audit(AuditOptions::default()).unwrap().invalid_findings == 0);
 }

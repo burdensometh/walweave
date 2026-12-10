@@ -28,7 +28,7 @@ pub struct IndexStats {
     pub pending_versions: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Index {
     keys: BTreeMap<Vec<u8>, Versions>,
     dirty: BTreeSet<ValueIdentity>,

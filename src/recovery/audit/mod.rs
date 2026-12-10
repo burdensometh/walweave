@@ -1,62 +1,75 @@
+mod capture;
 mod journal;
 mod physical;
 mod report;
 mod trace;
 
-pub use report::{AuditFinding, AuditOptions, AuditReport, FindingKind, JournalFrame, SegmentAudit};
+pub use report::{
+    render_audit, AuditFinding, AuditOptions, AuditOutput, AuditReport, FindingKind, JournalFrame, SegmentAudit,
+};
 pub use trace::{trace_key, KeyTrace, ReferenceState, TraceRow, VersionSource};
 
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
 use crate::index::DiskIndex;
-use crate::value::Segments;
-use crate::wal::Journal;
 use crate::{Error, Result};
 
-use report::{Findings, StoreFiles};
+use capture::Captured;
+pub(crate) use capture::take as capture_store;
+use report::Findings;
 
 pub fn audit_store(path: impl AsRef<Path>, options: AuditOptions) -> Result<AuditReport> {
     options.validate()?;
     let root = fs::canonicalize(path)?;
     let lock = acquire_reader_lock(&root)?;
-    let disk = DiskIndex::open_existing(root.join("index"))?;
-    let mut journal = Journal::open_read_only(&root.join("journal.wal"))?;
-    let segments = Segments::open_existing(root.join("values"))?;
+    let captured = capture::take(&root)?;
+    let report = audit_captured(&captured, options)?;
+    drop(lock);
+    Ok(report)
+}
+
+/// Audit the state captured in `captured`. Replay is bounded by the length
+/// recorded at capture time, and every read uses held descriptors, so a writer
+/// may append, rotate, publish and clean behind this call.
+pub(crate) fn audit_captured(captured: &Captured, options: AuditOptions) -> Result<AuditReport> {
+    options.validate()?;
+    let mut index = DiskIndex::load_from(captured.catalog.sequence, &captured.runs)?;
     let mut findings = Findings::new(options.max_findings);
-    let catalog = disk.catalog();
-    let journal_report = journal::inspect(&mut journal, catalog, options, &mut findings)?;
-    let mut index = disk.load()?;
-    let replay = journal.replay(catalog.wal_offset, catalog.txid, |entry| {
-        index.apply(entry.operation)
-    })?;
-    let survey = physical::survey(&index, &segments, &mut findings)?;
-    let inventory = StoreFiles::collect(&root, &disk, &segments)?;
-    let result = AuditReport {
+    let timeline = journal::inspect(
+        &mut captured.journal_clone()?,
+        captured.journal_len,
+        &captured.catalog,
+        &mut index,
+        options,
+        &mut findings,
+    )?;
+    let survey = physical::survey(&index, captured, &mut findings)?;
+
+    let catalog = &captured.catalog;
+    Ok(AuditReport {
         catalog_generation: catalog.generation,
         checkpoint_sequence: catalog.sequence,
         checkpoint_offset: catalog.wal_offset,
-        last_txid: replay.last_txid,
-        journal_bytes: replay.file_len,
-        uncheckpointed_transactions: replay.records,
-        incomplete_tail_bytes: replay.discarded_tail(),
+        last_txid: timeline.last_txid,
+        journal_bytes: captured.journal_len,
+        uncheckpointed_transactions: timeline.uncheckpointed,
+        incomplete_tail_bytes: timeline.incomplete_tail,
         sequence: index.sequence(),
         retained_versions: index.stats().versions,
         live_values: survey.live_values,
         retained_values: survey.retained_values,
         index_runs: catalog.runs.clone(),
-        unlisted_runs: inventory.unlisted_runs,
-        pending_catalog_exists: inventory.pending_catalog_exists,
-        allocated_value_bytes: inventory.value_bytes,
-        journal_frames: journal_report.frames,
-        historical_transactions: journal_report.total,
+        unlisted_runs: captured.unlisted_runs.clone(),
+        pending_catalog_exists: captured.pending_catalog_exists,
+        allocated_value_bytes: captured.value_bytes,
+        journal_frames: timeline.frames,
+        historical_transactions: timeline.total,
         segments: survey.segments,
         findings: findings.entries,
         omitted_findings: findings.omitted,
         invalid_findings: findings.invalid,
-    };
-    drop(lock);
-    Ok(result)
+    })
 }
 
 fn acquire_reader_lock(root: &Path) -> Result<File> {

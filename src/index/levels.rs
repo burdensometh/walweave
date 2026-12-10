@@ -62,7 +62,7 @@ pub(super) fn write(path: &Path, id: u64, rows: impl Iterator<Item = Row>) -> Re
     Ok(info)
 }
 
-pub(super) fn read(path: &Path, info: RunInfo, mut row_sink: impl FnMut(Row) -> Result<()>) -> Result<()> {
+pub(super) fn read(path: &Path, info: RunInfo, row_sink: impl FnMut(Row) -> Result<()>) -> Result<()> {
     let label = format!("index run {}", info.id);
     let file = File::open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -71,6 +71,11 @@ pub(super) fn read(path: &Path, info: RunInfo, mut row_sink: impl FnMut(Row) -> 
             error.into()
         }
     })?;
+    read_held(info, &file, row_sink)
+}
+
+pub(super) fn read_held(info: RunInfo, file: &File, mut row_sink: impl FnMut(Row) -> Result<()>) -> Result<()> {
+    let label = format!("index run {}", info.id);
     if file.metadata()?.len() != info.bytes {
         return Err(Error::corrupt(format!("{label} size differs from catalog")));
     }

@@ -1,9 +1,16 @@
 use std::str::SplitAsciiWhitespace;
 
+use walweave::recovery::AuditOptions;
 use walweave::snapshot::{ReadRequest, ScanRequest, MAX_SCAN_ITEMS};
 use walweave::{validate_key, Error, Mutation, Result, MAX_BATCH_BYTES, MAX_KEY_BYTES, MAX_MUTATIONS, MAX_VALUE_BYTES};
 
 use super::decode_hex;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AuditFormat {
+    Text,
+    Tsv,
+}
 
 pub(crate) enum Command {
     Ping,
@@ -31,6 +38,10 @@ pub(crate) enum Command {
     Plan,
     Clean(usize),
     Verify,
+    Audit {
+        options: walweave::recovery::AuditOptions,
+        format: AuditFormat,
+    },
     Stats,
     Runs,
     Segments,
@@ -176,6 +187,24 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
         "PLAN" => Command::Plan,
         "CLEAN" => Command::Clean(fields.usize("clean limit")?),
         "VERIFY" => Command::Verify,
+        "AUDIT" => {
+            let mut options = AuditOptions::default();
+            let mut format = AuditFormat::Tsv;
+            while let Some(field) = fields.values.next() {
+                match field {
+                    "text" => format = AuditFormat::Text,
+                    "tsv" => format = AuditFormat::Tsv,
+                    other => {
+                        let limit = parse_number(other, "audit findings")? as usize;
+                        if limit > 20_000 {
+                            return Err(Error::invalid("audit findings must be 0..20000"));
+                        }
+                        options.max_findings = limit;
+                    }
+                }
+            }
+            Command::Audit { options, format }
+        }
         "STATS" => Command::Stats,
         "RUNS" => Command::Runs,
         "SEGMENTS" => Command::Segments,
@@ -186,8 +215,9 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
         },
         _ => return Err(Error::invalid("unknown command")),
     };
-    fields.complete()?;
-    if let Command::Scan(request) = &command {
+    if !matches!(command, Command::Audit { .. }) {
+        fields.complete()?;
+    }    if let Command::Scan(request) = &command {
         if request.limit > MAX_SCAN_ITEMS {
             return Err(Error::invalid("scan limit exceeds 1024"));
         }

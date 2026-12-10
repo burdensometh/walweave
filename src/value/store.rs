@@ -66,7 +66,7 @@ impl Segments {
         directory.join(format!("{id:020}{SUFFIX}"))
     }
 
-    fn list_in(directory: &Path) -> Result<Vec<SegmentInfo>> {
+    pub(crate) fn list_in(directory: &Path) -> Result<Vec<SegmentInfo>> {
         let mut segments = Vec::new();
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
@@ -92,7 +92,6 @@ impl Segments {
     pub fn list(&self) -> Result<Vec<SegmentInfo>> {
         Self::list_in(&self.directory)
     }
-
     pub fn active_id(&self) -> Option<u64> {
         self.active.as_ref().map(|active| active.id)
     }
@@ -162,7 +161,7 @@ impl Segments {
         &self.directory
     }
 
-    fn checked_file(directory: &Path, id: u64) -> Result<File> {
+    pub(crate) fn checked_file(directory: &Path, id: u64) -> Result<File> {
         let path = Self::path_for(directory, id);
         let mut file = match File::open(&path) {
             Ok(file) => file,
@@ -274,24 +273,16 @@ impl Segments {
         Ok(records)
     }
 
-    pub(crate) fn walk(
-        &self,
+    pub(crate) fn walk_held(
+        file: &mut File,
         id: u64,
+        length: u64,
         mut visit: impl FnMut(u64, u64, Reference, &[u8], u64) -> Result<()>,
     ) -> Result<(u64, bool)> {
-        let mut file = Self::checked_file(&self.directory, id)?;
-        let length = file.metadata()?.len();
         let label = format!("segment {id}");
         let mut offset = SEGMENT_HEADER_BYTES;
         loop {
-            let frame = match read_frame(
-                &mut file,
-                RECORD_MAGIC,
-                offset,
-                length,
-                MAX_RECORD_BYTES,
-                &label,
-            )? {
+            let frame = match read_frame(file, RECORD_MAGIC, offset, length, MAX_RECORD_BYTES, &label)? {
                 FrameState::End => return Ok((offset, true)),
                 FrameState::Torn => return Ok((offset, false)),
                 FrameState::Complete(frame) => frame,

@@ -62,6 +62,16 @@ impl Journal {
         Self::with_file(File::open(path)?)
     }
 
+    /// Wrap a descriptor that was opened while the writer was quiescent.
+    /// The audit only ever reads through it.
+    pub(crate) fn open_captured(file: File) -> Result<Self> {
+        Self::with_file(file)
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     fn with_file(mut file: File) -> Result<Self> {
         file.seek(SeekFrom::Start(0))?;
         let mut header = [0; 8];
@@ -93,9 +103,21 @@ impl Journal {
         &mut self,
         offset: u64,
         last_txid: u64,
+        apply: impl FnMut(Entry, u64, u64) -> Result<()>,
+    ) -> Result<Replay> {
+        self.visit_to(offset, last_txid, u64::MAX, apply)
+    }
+
+    /// Replay complete frames up to `limit`, ignoring anything the journal
+    /// gained after that captured offset.
+    pub(crate) fn visit_to(
+        &mut self,
+        offset: u64,
+        last_txid: u64,
+        limit: u64,
         mut apply: impl FnMut(Entry, u64, u64) -> Result<()>,
     ) -> Result<Replay> {
-        let file_len = self.file.metadata()?.len();
+        let file_len = self.file.metadata()?.len().min(limit);
         if offset < WAL_HEADER_BYTES || offset > file_len {
             return Err(Error::corrupt("checkpoint offset is outside journal"));
         }

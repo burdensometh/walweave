@@ -2,12 +2,12 @@ use std::fmt::Write;
 
 use walweave::index::Version;
 use walweave::reclaim::{CleanReport, SegmentUsage};
-use walweave::recovery::{CheckpointInfo, Engine, StoreStats};
+use walweave::recovery::{render_audit, AuditOutput, CheckpointInfo, Engine, StoreStats};
 use walweave::snapshot::{MultiRead, ReadEntry, ValueStatus};
 use walweave::value::SegmentRecord;
 use walweave::{Error, Result};
 
-use super::{append_hex, Command};
+use super::{append_hex, AuditFormat, Command};
 
 pub(crate) struct ErrorReply<'a>(pub(crate) &'a Error);
 
@@ -21,6 +21,13 @@ impl std::fmt::Display for ErrorReply<'_> {
     }
 }
 
+pub(crate) enum Response {
+    /// One terminated reply line.
+    Line(String),
+    /// A leading `OK ...` line, the payload lines, and a closing `OK END`.
+    Block { header: String, lines: Vec<String> },
+}
+
 fn field(output: &mut String, bytes: &[u8]) {
     if bytes.is_empty() {
         output.push('_');
@@ -29,7 +36,11 @@ fn field(output: &mut String, bytes: &[u8]) {
     }
 }
 
-pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
+pub(crate) fn respond(engine: &Engine, command: Command) -> Result<Response> {
+    Ok(Response::Line(respond_line(engine, command)?))
+}
+
+fn respond_line(engine: &Engine, command: Command) -> Result<String> {
     match command {
         Command::Ping => Ok(format!("OK PONG {}", std::process::id())),
         Command::Commit(batch) => Ok(format!("OK COMMIT {}", engine.commit(batch)?)),
@@ -75,11 +86,36 @@ pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
                 report.sequence, report.references, report.logical_bytes, report.allocated_bytes
             ))
         }
+        Command::Audit { .. } => unreachable!("audit renders as a block"),
         Command::Stats => Ok(stats(engine.stats()?)),
         Command::Runs => Ok(runs(engine.stats()?)),
         Command::Segments => Ok(segments(engine.stats()?)),
         Command::Segment { id, after, limit } => Ok(records(engine.inspect_segment(id, after, limit)?)),
     }
+}
+
+pub(crate) fn respond_block(engine: &Engine, command: Command) -> Result<Response> {
+    let Command::Audit { options, format } = command else {
+        return respond(engine, command);
+    };
+    let report = engine.audit(options)?;
+    let output = match format {
+        AuditFormat::Text => AuditOutput::Text,
+        AuditFormat::Tsv => AuditOutput::Tsv,
+    };
+    let mut buffer = Vec::new();
+    render_audit(&report, output, &mut buffer).map_err(Error::Io)?;
+    let lines = buffer
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| String::from_utf8(line.to_vec()).map_err(|_| Error::corrupt("audit output is not UTF-8")))
+        .collect::<Result<Vec<_>>>()?;
+    let header = format!(
+        "OK AUDIT sequence={} checkpoint={} transactions={} uncheckpointed={} findings={} omitted={} lines={}",
+        report.sequence, report.checkpoint_sequence, report.historical_transactions,
+        report.uncheckpointed_transactions, report.invalid_findings, report.omitted_findings, lines.len(),
+    );
+    Ok(Response::Block { header, lines })
 }
 
 fn value(status: ValueStatus) -> String {

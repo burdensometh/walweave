@@ -13,6 +13,7 @@ use wire::{Reply, Session};
 pub(super) fn run(settings: ClientSettings) -> Result<()> {
     let mut session = Session::connect(&settings.socket)?;
     match settings.mode {
+        ClientMode::Audit { options, output } => audit(&mut session, options, output)?,
         ClientMode::Call(line) => {
             let reply = session.exchange(&line)?;
             println!("{}", reply.line);
@@ -25,6 +26,23 @@ pub(super) fn run(settings: ClientSettings) -> Result<()> {
         }
         ClientMode::BatchFile(path) => batch::submit(&mut session, &path)?,
     }
+    Ok(())
+}
+
+fn audit(session: &mut Session, options: walweave::recovery::AuditOptions, output: walweave::recovery::AuditOutput) -> Result<()> {
+    let format = match output {
+        walweave::recovery::AuditOutput::Text => "text",
+        walweave::recovery::AuditOutput::Tsv => "tsv",
+    };
+    let command = format!("AUDIT {} {format}", options.max_findings);
+    let (reply, lines) = session.exchange_block(&command)?;
+    reply.check()?;
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    for entry in lines {
+        write_line(&mut stdout, &entry)?;
+    }
+    stdout.flush()?;
     Ok(())
 }
 

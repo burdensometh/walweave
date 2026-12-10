@@ -8,6 +8,7 @@ use crate::value::{SegmentInfo, SegmentRecord};
 use crate::wal::JournalInfo;
 use crate::{Error, Mutation, Result};
 
+use super::audit::{audit_captured, capture_store, AuditOptions, AuditReport};
 use super::control::{Boundary, Control, StopAt};
 use super::health::Health;
 use super::startup::{inspect_index, Loaded};
@@ -213,5 +214,25 @@ impl Engine {
             logical_bytes,
             allocated_bytes,
         })
+    }
+
+    /// Audit one captured state while writes continue.
+    ///
+    /// The capture opens descriptors under the same writer mutex and file
+    /// protection lock that commits, rotations, checkpoints and cleaning take,
+    /// so it sees one complete state. Release happens before the scan; later
+    /// writes and cleaning then proceed while the audit reads only the held
+    /// descriptors and recorded lengths.
+    pub fn audit(&self, options: AuditOptions) -> Result<AuditReport> {
+        let captured = {
+            self.health.ensure()?;
+            let writer = self.writer()?;
+            let files = self.views.retire()?;
+            let captured = capture_store(&self.root)?;
+            drop(files);
+            drop(writer);
+            captured
+        };
+        audit_captured(&captured, options)
     }
 }

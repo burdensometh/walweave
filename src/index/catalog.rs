@@ -2,7 +2,10 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::codec::{number_from_filename, open_new, require_frame, sync_dir, write_frame, Decoder, Encoder};
+use crate::codec::{
+    number_from_filename, open_new, read_frame, require_frame, sync_dir, write_frame, Decoder,
+    Encoder, Frame, FrameState,
+};
 use crate::wal::WAL_HEADER_BYTES;
 use crate::{Error, Result};
 
@@ -90,6 +93,22 @@ impl Catalog {
         }
         Ok(Self { generation, sequence, txid, wal_offset, runs })
     }
+
+    pub(crate) fn open_bytes(bytes: &[u8]) -> Result<Self> {
+        let frame = require_frame_bytes(bytes, CATALOG_MAGIC, MAX_CATALOG, "catalog")?;
+        if frame.end != bytes.len() as u64 {
+            return Err(Error::corrupt("catalog has trailing bytes"));
+        }
+        Self::decode(&frame.bytes)
+    }
+}
+
+fn require_frame_bytes(bytes: &[u8], magic: [u8; 4], max: usize, label: &str) -> Result<Frame> {
+    let mut input = std::io::Cursor::new(bytes);
+    match read_frame(&mut input, magic, 0, bytes.len() as u64, max, label)? {
+        FrameState::Complete(frame) => Ok(frame),
+        _ => Err(Error::corrupt(format!("{label} is missing or truncated"))),
+    }
 }
 
 pub(crate) struct Staged {
@@ -103,6 +122,16 @@ pub(crate) struct DiskIndex {
 }
 
 impl DiskIndex {
+    /// Load every catalogued run through an already-open descriptor. The
+    /// catalog is the caller's captured copy, not a re-read of disk.
+    pub(crate) fn load_from(sequence: u64, files: &[(RunInfo, File)]) -> Result<Index> {
+        let mut index = Index::seeded(sequence);
+        for (info, file) in files {
+            levels::read_held(*info, file, |row| index.restore(row))?;
+        }
+        Ok(index)
+    }
+
     pub(crate) fn open(directory: PathBuf) -> Result<(Self, bool)> {
         fs::create_dir_all(&directory)?;
         Self::at_path(directory)

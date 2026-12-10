@@ -2,9 +2,10 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
 use crate::index::{Index, Row};
-use crate::value::{Reference, SegmentInfo, Segments};
+use crate::value::{Reference, SegmentInfo};
 use crate::Result;
 
+use super::capture::Captured;
 use super::report::{FindingKind, Findings};
 use super::SegmentAudit;
 
@@ -25,14 +26,14 @@ type Addresses = BTreeMap<u64, BTreeMap<u64, Owner>>;
 
 pub(super) fn survey(
     index: &Index,
-    segments: &Segments,
+    captured: &Captured,
     findings: &mut Findings,
 ) -> Result<PhysicalSurvey> {
     let mut result = PhysicalSurvey::default();
     let mut expected = collect_owners(index, findings, &mut result);
-    for file in segments.list()? {
+    for file in &captured.segments {
         let mut expected = expected.remove(&file.id).unwrap_or_default();
-        let segment = inspect_segment(segments, &file, &mut expected, findings);
+        let segment = inspect_segment(captured, file, &mut expected, findings);
         for (&offset, owner) in &expected {
             missing(findings, file.id, offset, owner);
         }
@@ -71,7 +72,7 @@ fn collect_owners(index: &Index, findings: &mut Findings, survey: &mut PhysicalS
 }
 
 fn inspect_segment(
-    segments: &Segments,
+    captured: &Captured,
     file: &SegmentInfo,
     expected: &mut BTreeMap<u64, Owner>,
     findings: &mut Findings,
@@ -81,7 +82,7 @@ fn inspect_segment(
         file_bytes: file.bytes,
         ..SegmentAudit::default()
     };
-    let scanned = segments.walk(file.id, |position, end, reference, key, version| {
+    let scanned = captured.walk_segment(file.id, |position, end, reference, key, version| {
         result.scanned_to = end;
         match expected.remove(&position) {
             Some(owner) if owner.reference == reference && owner.row.key == key && owner.row.version.sequence == version => {

@@ -55,6 +55,30 @@ impl Session {
         };
         Ok(Reply { line, ok })
     }
+
+    /// Send a request whose reply is `header`, payload lines, then `OK END`.
+    /// Returns the header and every payload line in order.
+    pub(super) fn exchange_block(&mut self, line: &str) -> Result<(Reply, Vec<String>)> {
+        let header = self.exchange(line)?;
+        if !header.ok {
+            return Ok((header, Vec::new()));
+        }
+        let mut lines = Vec::new();
+        loop {
+            let mut frame = Vec::new();
+            if !read_line(&mut self.reader, MAX_RESPONSE, &mut frame)? {
+                return Err(Error::Unavailable("server closed mid-block reply".into()));
+            }
+            let text = String::from_utf8(frame).map_err(|_| Error::corrupt("server reply is not UTF-8"))?;
+            if text == "OK END" {
+                return Ok((header, lines));
+            }
+            if let Some(rest) = text.strip_prefix("ERR ") {
+                return Err(Error::corrupt(format!("audit reply failed mid-block: {rest}")));
+            }
+            lines.push(text);
+        }
+    }
 }
 
 impl Reply {

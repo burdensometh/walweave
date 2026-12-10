@@ -3,10 +3,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use walweave::recovery::{AuditOptions, Boundary, Options, StopAt};
+use walweave::recovery::{AuditOptions, AuditOutput, Boundary, Options, StopAt};
 use walweave::{Error, Result};
 
-use super::offline::{self, Output};
+use super::offline;
 
 pub(super) const HELP: &str = concat!(
     "walweave serve --db DIR --socket PATH [--segment-bytes N] [--workers N] [--idle-seconds N] [--stop-at PHASE]\n",
@@ -16,6 +16,7 @@ pub(super) const HELP: &str = concat!(
     "walweave get-file --socket PATH KEY_HEX OUTPUT_PATH [latest|SNAPSHOT] [--replace]\n",
     "walweave batch-file --socket PATH MANIFEST_PATH\n",
     "walweave audit --db DIR [--max-findings N] [--journal-frames N] [--output text|tsv]\n",
+    "walweave audit --socket PATH [--max-findings N] [--output text|tsv]\n",
     "walweave trace --db DIR KEY_HEX [--limit N]\n",
     "walweave backup --db DIR --archive FILE\n",
     "walweave restore --archive FILE --db DIR\n",
@@ -45,6 +46,7 @@ pub(super) struct ClientSettings {
 }
 
 pub(super) enum ClientMode {
+    Audit { options: AuditOptions, output: AuditOutput },
     Call(String),
     Pipe,
     PutFile {
@@ -122,7 +124,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> 
         "call" | "pipe" | "put-file" | "get-file" | "batch-file" => {
             Action::Client(parse_client(&mut args, &command)?)
         }
-        "audit" => Action::Offline(parse_audit(&mut args)?),
+        "audit" => parse_audit(&mut args)?,
         "trace" => parse_trace(&mut args)?,
         "backup" | "restore" => Action::Offline(parse_archive(&mut args, &command)?),
         "boundaries" => Action::Boundaries,
@@ -200,10 +202,11 @@ fn parse_client(args: &mut Arguments, command: &str) -> Result<ClientSettings> {
     Ok(ClientSettings { socket, mode })
 }
 
-fn parse_audit(args: &mut Arguments) -> Result<offline::Action> {
+fn parse_audit(args: &mut Arguments) -> Result<Action> {
     let mut root = None;
+    let mut socket = None;
     let mut options = AuditOptions::default();
-    let mut output = Output::default();
+    let mut output = AuditOutput::default();
     let mut seen = BTreeSet::new();
     while args.values.peek().is_some() {
         let flag = args.text("audit option")?;
@@ -212,18 +215,25 @@ fn parse_audit(args: &mut Arguments) -> Result<offline::Action> {
         }
         match flag.as_str() {
             "--db" => root = Some(args.path("data directory")?),
+            "--socket" => socket = Some(args.path("socket path")?),
             "--max-findings" => {
                 options.max_findings = args.integer("maximum findings", 0, 20_000)? as usize;
             }
             "--journal-frames" => {
                 options.journal_frames = args.integer("journal frames", 0, 4096)? as usize;
             }
-            "--output" => output = Output::parse(&args.text("output style")?)?,
+            "--output" => output = AuditOutput::parse(&args.text("output style")?)?,
             _ => return Err(Error::invalid(format!("unknown audit option {flag}"))),
         }
     }
-    let root = root.ok_or_else(|| Error::invalid("audit requires --db"))?;
-    Ok(offline::Action::Audit { root, options, output })
+    match (root, socket) {
+        (Some(root), None) => Ok(Action::Offline(offline::Action::Audit { root, options, output })),
+        (None, Some(socket)) => Ok(Action::Client(ClientSettings {
+            socket,
+            mode: ClientMode::Audit { options, output },
+        })),
+        _ => Err(Error::invalid("audit requires exactly one of --db or --socket")),
+    }
 }
 
 fn parse_archive(args: &mut Arguments, command: &str) -> Result<offline::Action> {

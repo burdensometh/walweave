@@ -62,13 +62,20 @@ A view is `latest` (default) or an active read token. Scan and multi-get return 
 
 ## Offline operations
 
-Stop the writer before using `audit`, `trace`, or `backup`. These commands take a shared directory lock and open store data read-only.
+Stop the writer before using `backup`. These commands take a shared directory lock and open store data read-only. `audit --db` also runs offline, with no writer present.
 
 ```sh
 "$ww" audit --db store-work/db --journal-frames 8 --output tsv
 "$ww" trace --db store-work/db 61 --limit 60
 "$ww" backup --db store-work/db --archive store-work/database.wwb
 "$ww" restore --archive store-work/database.wwb --db store-work/restored
+```
+
+`audit --socket` audits a running server. The capture opens descriptors under the same locks that commits, flushes and cleaning take, so each report is one complete state; writes, flushes and cleanups then resume, and later activity does not alter the state being checked. The audit only reads the held descriptors and the lengths recorded at capture, so it never modifies the files it inspects. The wire command `AUDIT max_findings [text|tsv]` returns the same report as a block: an `OK AUDIT ...` header, the report lines, and `OK END`.
+
+```sh
+"$ww" audit --socket store-work/ww.sock --output tsv
+"$ww" call --socket store-work/ww.sock AUDIT 100 tsv
 ```
 
 Audit compares on-disk files with the reconstructed index and reports read ownership, unindexed physical records, retained files, and incomplete tails. Its exit code is nonzero for invalid findings. Trace lists the immutable run and journal uses of one key and whether each stored reference is still authoritative, historical, or invalid. Backups contain the current catalog, its runs, the journal and value files. Restore validates the archive and its staged database before moving the staged directory into a fresh destination. Use an archive outside the database directory and a destination parent managed by the store operator.
