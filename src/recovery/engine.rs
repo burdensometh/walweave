@@ -68,6 +68,7 @@ pub struct Engine {
     writer: Mutex<Writer>,
     pub(super) control: Control,
     pub(super) health: Health,
+    pub(super) ingests: Mutex<super::ingest::Sessions>,
     replayed: u64,
     trimmed: u64,
     _directory_lock: File,
@@ -80,6 +81,7 @@ impl Engine {
         }
         let loaded = Loaded::open(path.as_ref(), options.segment_target)?;
         let segments_directory = loaded.segments.directory().to_owned();
+        let ingests = super::ingest::Sessions::open(loaded.root.join(super::ingest::STAGING_DIRECTORY))?;
         let writer = Writer {
             disk: loaded.disk,
             journal: loaded.journal,
@@ -93,6 +95,7 @@ impl Engine {
             writer: Mutex::new(writer),
             control: Control::new(options.stop_at),
             health: Health::initial(),
+            ingests: Mutex::new(ingests),
             replayed: loaded.replay.records,
             trimmed: loaded.replay.discarded_tail(),
             _directory_lock: loaded.lock,

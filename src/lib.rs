@@ -15,6 +15,12 @@ pub const MAX_KEY_BYTES: usize = 512;
 pub const MAX_VALUE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MUTATIONS: usize = 1024;
+/// A bulk load may hold far more records than an interactive batch.
+pub const MAX_INGEST_MUTATIONS: usize = 262_144;
+/// Values staged for one bulk load are held until the load commits.
+pub const MAX_INGEST_BYTES: usize = 256 * 1024 * 1024;
+/// Concurrent bulk loads share the writer and their staged values in memory.
+pub const MAX_INGEST_LOADERS: usize = 16;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

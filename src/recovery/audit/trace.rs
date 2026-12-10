@@ -159,7 +159,7 @@ fn collect_journal(
     journal.visit(WAL_HEADER_BYTES, 0, |entry, _, end| {
         let checkpointed = end <= checkpoint_offset;
         match entry.operation {
-            Operation::Commit { sequence, changes } => {
+            Operation::Commit { sequence, changes } | Operation::BulkCommit { sequence, changes } => {
                 for change in changes.into_iter().filter(|change| change.key.as_slice() == key) {
                     output.push(TraceRow {
                         source: VersionSource::Commit(entry.txid),

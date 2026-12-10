@@ -1,6 +1,6 @@
 use crate::reclaim::{authoritative, copy_batch, estimate, CleanReport, ReclaimPlan};
 use crate::wal::Operation;
-use crate::{Error, Result, MAX_MUTATIONS};
+use crate::{Error, Result, MAX_INGEST_MUTATIONS, MAX_MUTATIONS};
 
 use super::control::Boundary;
 use super::engine::{CheckpointInfo, Engine};
@@ -36,7 +36,18 @@ impl Engine {
         }
         let stage = match &compacted {
             Some(index) => writer.disk.stage(sequence, writer.txid, end, true, index.rows())?,
-            None => writer.disk.stage(sequence, writer.txid, end, false, state.index.dirty_rows())?,
+            // A bulk load leaves more dirty rows than fits one journal
+            // transaction; fold the whole index into one immutable run so the
+            // catalog watermark advances past that transaction.
+            None => {
+                let rows = state.index.dirty_rows().take(MAX_INGEST_MUTATIONS + 1).collect::<Vec<_>>();
+                if rows.len() > MAX_INGEST_MUTATIONS {
+                    let compacted = state.index.compact(&state.views());
+                    writer.disk.stage(sequence, writer.txid, end, false, compacted.rows())?
+                } else {
+                    writer.disk.stage(sequence, writer.txid, end, false, rows.into_iter())?
+                }
+            }
         };
         drop(state);
         self.control.arrive(Boundary::RunSynced);

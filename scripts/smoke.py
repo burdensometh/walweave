@@ -90,6 +90,16 @@ def exercise(binary, root):
     crash = serve(("--stop-at", "wal-synced"))
     try:
         wait_ready(address, crash)
+        assert request(address, "INGEST 2 79 0b 7a 0c") == ""
+        assert crash.wait(timeout=10) == 86
+    finally:
+        if crash.poll() is None:
+            crash.kill()
+            crash.wait(timeout=10)
+
+    crash = serve(("--stop-at", "wal-synced"))
+    try:
+        wait_ready(address, crash)
         assert request(address, "BATCH 2 78 0a 62 -") == ""
         assert crash.wait(timeout=10) == 86
     finally:
@@ -100,19 +110,20 @@ def exercise(binary, root):
     server = serve()
     try:
         wait_ready(address, server)
-        assert request(address, "GET 78") == "OK VALUE 8 0a"
-        assert request(address, "GET 62") == "OK DELETED 8"
-        assert request(address, "VERIFY").startswith("OK VERIFY sequence=8 ")
+        assert request(address, "GET 78") == "OK VALUE 9 0a"
+        assert request(address, "GET 62") == "OK DELETED 9"
+        assert request(address, "VERIFY").startswith("OK VERIFY sequence=9 ")
+        assert request(address, "GET 7a") == "OK VALUE 8 0c"
     finally:
         if server.poll() is None:
             server.terminate()
         server.wait(timeout=10)
 
     audit = subprocess.run(
-        [binary, "audit", "--db", store, "--journal-frames", "4", "--output", "tsv"],
+        [binary, "audit", "--db", store, "--journal-frames", "5", "--output", "tsv"],
         capture_output=True, text=True, check=True, timeout=30,
     ).stdout
-    assert "stat\tsequence\t8\n" in audit, audit
+    assert "stat\tsequence\t9\n" in audit, audit
     print("independent reader, writer, value files, WAL exit and restart verified")
 
 

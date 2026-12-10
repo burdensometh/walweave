@@ -15,6 +15,7 @@ pub(super) const HELP: &str = concat!(
     "walweave put-file --socket PATH KEY_HEX VALUE_PATH\n",
     "walweave get-file --socket PATH KEY_HEX OUTPUT_PATH [latest|SNAPSHOT] [--replace]\n",
     "walweave batch-file --socket PATH MANIFEST_PATH\n",
+    "walweave ingest-file --socket PATH MANIFEST_PATH\n",
     "walweave audit --db DIR [--max-findings N] [--journal-frames N] [--output text|tsv]\n",
     "walweave trace --db DIR KEY_HEX [--limit N]\n",
     "walweave backup --db DIR --archive FILE\n",
@@ -58,6 +59,7 @@ pub(super) enum ClientMode {
         replace: bool,
     },
     BatchFile(PathBuf),
+    IngestFile(PathBuf),
 }
 
 struct Arguments {
@@ -119,7 +121,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> 
     let command = args.text("command")?;
     let action = match command.as_str() {
         "serve" => Action::Serve(parse_server(&mut args)?),
-        "call" | "pipe" | "put-file" | "get-file" | "batch-file" => {
+        "call" | "pipe" | "put-file" | "get-file" | "batch-file" | "ingest-file" => {
             Action::Client(parse_client(&mut args, &command)?)
         }
         "audit" => Action::Offline(parse_audit(&mut args)?),
@@ -195,6 +197,7 @@ fn parse_client(args: &mut Arguments, command: &str) -> Result<ClientSettings> {
             ClientMode::GetFile { key, path, view, replace }
         }
         "batch-file" => ClientMode::BatchFile(args.path("batch manifest path")?),
+        "ingest-file" => ClientMode::IngestFile(args.path("ingest manifest path")?),
         _ => unreachable!("caller only routes known client commands"),
     };
     Ok(ClientSettings { socket, mode })

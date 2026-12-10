@@ -79,6 +79,30 @@ impl Index {
                 }
                 self.sequence = sequence;
             }
+            Operation::BulkCommit { sequence, changes } => {
+                if self.sequence.checked_add(1) != Some(sequence) {
+                    return Err(Error::corrupt("index bulk commit sequence discontinuity"));
+                }
+                // The whole batch becomes visible at one sequence: every key
+                // receives the same version, and nothing is inserted unless
+                // the entire operation validates.
+                let mut previous: Option<&[u8]> = None;
+                for change in &changes {
+                    if previous.is_some_and(|last| last >= change.key.as_slice()) {
+                        return Err(Error::corrupt("bulk commit keys are not strictly ascending"));
+                    }
+                    previous = Some(&change.key);
+                }
+                for change in changes {
+                    self.keys
+                        .entry(change.key.clone())
+                        .or_default()
+                        .insert(sequence, change.new);
+                    self.dirty
+                        .insert(ValueIdentity::new(change.key, sequence));
+                }
+                self.sequence = sequence;
+            }
             Operation::Move { changes } => {
                 for change in &changes {
                     let exists = self

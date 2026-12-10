@@ -56,7 +56,26 @@ pub(crate) fn respond(engine: &Engine, command: Command) -> Result<String> {
         Command::Flush => Ok(checkpoint("FLUSH", engine.flush()?)),
         Command::Compact => Ok(checkpoint("COMPACT", engine.compact()?)),
         Command::Rotate => Ok(format!("OK ROTATE {}", engine.rotate()?)),
-        Command::Plan => {
+        Command::IngestOpen => {
+            let open = engine.begin_ingest()?;
+            Ok(format!("OK INGEST-OPEN {} {}", open.token, open.sequence))
+        }
+        Command::IngestAdd { token, mutations } => {
+            let progress = engine.ingest_add(token, mutations)?;
+            Ok(format!("OK INGEST-ADD {} {} {}", progress.token, progress.count, progress.bytes))
+        }
+        Command::IngestCommit { token } => {
+            let report = engine.ingest_commit(token)?;
+            Ok(format!("OK INGEST-COMMIT {} {} {}", report.token, report.sequence, report.count))
+        }
+        Command::IngestAbort { token } => {
+            engine.ingest_abort(token)?;
+            Ok(format!("OK INGEST-ABORT {token}"))
+        }
+        Command::Ingest(mutations) => {
+            let report = engine.ingest(mutations)?;
+            Ok(format!("OK INGEST {} {}", report.sequence, report.count))
+        }        Command::Plan => {
             let plan = engine.plan_reclaim()?;
             let mut output = format!(
                 "OK PLAN versions_before={} versions_retained={} segments={}",

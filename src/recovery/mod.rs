@@ -3,6 +3,7 @@ mod audit;
 mod control;
 mod engine;
 mod health;
+mod ingest;
 mod maintenance;
 mod startup;
 mod writer;
@@ -12,3 +13,4 @@ pub use audit::{audit_store, AuditFinding, AuditOptions, AuditReport, FindingKin
 pub use audit::{trace_key, KeyTrace, ReferenceState, TraceRow, VersionSource};
 pub use control::{Boundary, StopAt};
 pub use engine::{CheckpointInfo, Engine, Options, StoreStats, VerifyReport};
+pub use ingest::{IngestOpen, IngestProgress, IngestReport};

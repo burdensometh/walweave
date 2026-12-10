@@ -2,12 +2,15 @@ use std::collections::BTreeSet;
 
 use crate::codec::{Decoder, Encoder};
 use crate::value::Reference;
-use crate::{Error, Result, MAX_KEY_BYTES, MAX_MUTATIONS};
+use crate::{Error, Result, MAX_INGEST_MUTATIONS, MAX_KEY_BYTES, MAX_MUTATIONS};
 
 const USER_COMMIT: u8 = 1;
 const RELOCATION: u8 = 2;
+const BULK_COMMIT: u8 = 3;
 pub(super) const RECORD_MAGIC: [u8; 4] = *b"WWL1";
-pub(super) const MAX_WAL_PAYLOAD: usize = 600 * MAX_MUTATIONS + 64;
+// A bulk load journals only key/reference pairs, but may carry far more than
+// an interactive batch. 600 bytes covers the largest possible change.
+pub(super) const MAX_WAL_PAYLOAD: usize = 600 * MAX_INGEST_MUTATIONS + 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CommitChange {
@@ -31,6 +34,11 @@ pub(crate) enum Operation {
     },
     Move {
         changes: Vec<MoveChange>,
+    },
+    /// One atomic bulk load. `changes` are in strictly ascending key order.
+    BulkCommit {
+        sequence: u64,
+        changes: Vec<CommitChange>,
     },
 }
 
@@ -69,6 +77,20 @@ impl Entry {
                     change.new.encode(&mut output);
                 }
             }
+            Operation::BulkCommit { sequence, changes } => {
+                output.byte(BULK_COMMIT);
+                output.u64(*sequence);
+                put_bulk_count(&mut output, changes.len())?;
+                for change in changes {
+                    output.sized(&change.key)?;
+                    if let Some(reference) = change.new {
+                        output.byte(1);
+                        reference.encode(&mut output);
+                    } else {
+                        output.byte(0);
+                    }
+                }
+            }
         }
         Ok(output.finish())
     }
@@ -82,6 +104,7 @@ impl Entry {
         let operation = match input.byte()? {
             USER_COMMIT => decode_commit(&mut input)?,
             RELOCATION => decode_moves(&mut input)?,
+            BULK_COMMIT => decode_bulk_commit(&mut input)?,
             _ => return Err(Error::corrupt("unknown transaction kind")),
         };
         input.done()?;
@@ -105,6 +128,30 @@ fn get_count(input: &mut Decoder<'_>) -> Result<usize> {
     Ok(count)
 }
 
+fn put_bulk_count(output: &mut Encoder, count: usize) -> Result<()> {
+    if count == 0 || count > MAX_INGEST_MUTATIONS {
+        return Err(Error::invalid("bulk transaction needs 1..262144 records"));
+    }
+    output.u32(count as u32);
+    Ok(())
+}
+
+fn get_bulk_count(input: &mut Decoder<'_>) -> Result<usize> {
+    let count = input.u32()? as usize;
+    if count == 0 || count > MAX_INGEST_MUTATIONS {
+        return Err(Error::corrupt("invalid bulk journal count"));
+    }
+    Ok(count)
+}
+
+fn decode_change(input: &mut Decoder<'_>) -> Result<Option<Reference>> {
+    match input.byte()? {
+        0 => Ok(None),
+        1 => Ok(Some(Reference::decode(input)?)),
+        _ => Err(Error::corrupt("invalid journal change kind")),
+    }
+}
+
 fn get_key(input: &mut Decoder<'_>) -> Result<Vec<u8>> {
     let key = input.sized(MAX_KEY_BYTES)?.to_vec();
     if key.is_empty() {
@@ -126,14 +173,30 @@ fn decode_commit(input: &mut Decoder<'_>) -> Result<Operation> {
         if !keys.insert(key.clone()) {
             return Err(Error::corrupt("duplicate key in commit"));
         }
-        let new = match input.byte()? {
-            0 => None,
-            1 => Some(Reference::decode(input)?),
-            _ => return Err(Error::corrupt("invalid journal change kind")),
-        };
+        let new = decode_change(input)?;
         changes.push(CommitChange { key, new });
     }
     Ok(Operation::Commit { sequence, changes })
+}
+
+fn decode_bulk_commit(input: &mut Decoder<'_>) -> Result<Operation> {
+    let sequence = input.u64()?;
+    if sequence == 0 {
+        return Err(Error::corrupt("bulk commit sequence is zero"));
+    }
+    let count = get_bulk_count(input)?;
+    let mut previous: Option<Vec<u8>> = None;
+    let mut changes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = get_key(input)?;
+        if previous.as_ref().is_some_and(|last| last >= &key) {
+            return Err(Error::corrupt("bulk commit keys are not strictly ascending"));
+        }
+        let new = decode_change(input)?;
+        previous = Some(key.clone());
+        changes.push(CommitChange { key, new });
+    }
+    Ok(Operation::BulkCommit { sequence, changes })
 }
 
 fn decode_moves(input: &mut Decoder<'_>) -> Result<Operation> {

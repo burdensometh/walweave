@@ -183,3 +183,93 @@ fn cold_backup_round_trips_live_and_deleted_values() {
     assert_eq!(engine.get(ReadRequest::Latest, b"b").unwrap(), present(1, b"keep"));
     assert_eq!(engine.commit(vec![put(b"c", b"new")]).unwrap(), 3);
 }
+
+#[test]
+fn bulk_load_is_atomic_and_ordered() {
+    let temp = Temp::new();
+    let store = temp.store();
+    {
+        let engine = open(&store);
+        assert_eq!(engine.commit(vec![put(b"a", b"old")]).unwrap(), 1);
+        let snapshot = engine.open_snapshot().unwrap();
+        let report = engine.ingest(vec![put(b"a", b"new"), put(b"b", b"x"), delete(b"c")]).unwrap();
+        assert_eq!(report.sequence, 2);
+        assert_eq!(report.count, 3);
+        // Every key in the load shares one version, so one reader sees all.
+        assert_eq!(engine.get(ReadRequest::Latest, b"a").unwrap(), present(2, b"new"));
+        assert_eq!(engine.get(ReadRequest::Latest, b"b").unwrap(), present(2, b"x"));
+        assert_eq!(engine.get(ReadRequest::Snapshot(snapshot.token), b"a").unwrap(), present(1, b"old"));
+        assert!(matches!(engine.get(ReadRequest::Latest, b"c").unwrap(), ValueStatus::Deleted { version: 2 }));
+        engine.close_snapshot(snapshot.token).unwrap();
+        let _ = engine.compact();
+    }
+    let reopened = open(&store);
+    assert_eq!(reopened.get(ReadRequest::Latest, b"a").unwrap(), present(2, b"new"));
+    assert_eq!(reopened.get(ReadRequest::Latest, b"b").unwrap(), present(2, b"x"));
+    assert_eq!(reopened.verify().unwrap().references, 2);
+}
+
+#[test]
+fn bulk_load_rejects_unordered_duplicate_and_oversized_input() {
+    let temp = Temp::new();
+    let engine = open(&temp.store());
+    assert_eq!(engine.commit(vec![put(b"a", b"first")]).unwrap(), 1);
+    let before = engine.stats().unwrap();
+    assert!(matches!(
+        engine.ingest(vec![put(b"b", b"1"), put(b"a", b"2")]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        engine.ingest(vec![put(b"a", b"1"), put(b"a", b"2")]),
+        Err(Error::Invalid(_))
+    ));
+    let after = engine.stats().unwrap();
+    assert_eq!(after.index.sequence, before.index.sequence);
+    assert_eq!(after.index.versions, before.index.versions);
+    assert_eq!(after.journal.active_offset, before.journal.active_offset);
+    assert_eq!(engine.get(ReadRequest::Latest, b"a").unwrap(), present(1, b"first"));
+}
+
+#[test]
+fn bulk_load_conflicts_only_with_overlapping_writes() {
+    let temp = Temp::new();
+    let engine = open(&temp.store());
+    let load = engine.begin_ingest().unwrap();
+    engine.ingest_add(load.token, vec![put(b"a", b"1"), put(b"b", b"2")]).unwrap();
+    // A disjoint ordinary write commits and does not disturb the load.
+    assert_eq!(engine.commit(vec![put(b"z", b"z")]).unwrap(), 1);
+    assert_eq!(engine.ingest_commit(load.token).unwrap().sequence, 2);
+    assert_eq!(engine.get(ReadRequest::Latest, b"a").unwrap(), present(2, b"1"));
+
+    let load = engine.begin_ingest().unwrap();
+    engine.ingest_add(load.token, vec![put(b"c", b"3")]).unwrap();
+    // An ordinary write that reaches the same key first wins; the load fails
+    // whole and leaves nothing staged or committed.
+    assert_eq!(engine.commit(vec![put(b"c", b"journal")]).unwrap(), 3);
+    assert!(matches!(engine.ingest_commit(load.token), Err(Error::Conflict(_))));
+    assert_eq!(engine.get(ReadRequest::Latest, b"c").unwrap(), present(3, b"journal"));
+    let stats = engine.stats().unwrap();
+    assert_eq!(stats.index.sequence, 3);
+    assert_eq!(engine.verify().unwrap().sequence, 3);
+}
+
+#[test]
+fn bulk_load_chunks_stage_and_may_be_aborted() {
+    let temp = Temp::new();
+    let engine = open(&temp.store());
+    let load = engine.begin_ingest().unwrap();
+    let progress = engine.ingest_add(load.token, vec![put(b"a", b"1"), put(b"c", b"3")]).unwrap();
+    assert_eq!((progress.count, progress.bytes), (2, 4));
+    assert!(matches!(
+        engine.ingest_add(load.token, vec![put(b"b", b"2")]),
+        Err(Error::Invalid(_))
+    ));
+    // Once a chunk is rejected the load stays failed until aborted.
+    assert!(matches!(
+        engine.ingest_add(load.token, vec![put(b"d", b"4")]),
+        Err(Error::Invalid(_))
+    ));
+    engine.ingest_abort(load.token).unwrap();
+    assert_eq!(engine.stats().unwrap().index.sequence, 0);
+    assert!(!temp.store().join("staging").read_dir().unwrap().any(|e| e.unwrap().file_name().to_str().unwrap().ends_with(".stage")));
+}

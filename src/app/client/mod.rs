@@ -24,6 +24,7 @@ pub(super) fn run(settings: ClientSettings) -> Result<()> {
             files::get(&mut session, &key, &view, &path, replace)?;
         }
         ClientMode::BatchFile(path) => batch::submit(&mut session, &path)?,
+        ClientMode::IngestFile(path) => batch::ingest(&mut session, &path)?,
     }
     Ok(())
 }

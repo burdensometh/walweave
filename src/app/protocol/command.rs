@@ -1,7 +1,7 @@
 use std::str::SplitAsciiWhitespace;
 
 use walweave::snapshot::{ReadRequest, ScanRequest, MAX_SCAN_ITEMS};
-use walweave::{validate_key, Error, Mutation, Result, MAX_BATCH_BYTES, MAX_KEY_BYTES, MAX_MUTATIONS, MAX_VALUE_BYTES};
+use walweave::{validate_key, Error, Mutation, Result, MAX_BATCH_BYTES, MAX_INGEST_BYTES, MAX_INGEST_MUTATIONS, MAX_KEY_BYTES, MAX_MUTATIONS, MAX_VALUE_BYTES};
 
 use super::decode_hex;
 
@@ -39,6 +39,18 @@ pub(crate) enum Command {
         after: u64,
         limit: usize,
     },
+    IngestOpen,
+    IngestAdd {
+        token: u64,
+        mutations: Vec<Mutation>,
+    },
+    IngestCommit {
+        token: u64,
+    },
+    IngestAbort {
+        token: u64,
+    },
+    Ingest(Vec<Mutation>),
 }
 
 struct Fields<'a> {
@@ -102,10 +114,10 @@ fn parse_key(value: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn parse_batch(fields: &mut Fields<'_>) -> Result<Vec<Mutation>> {
+fn parse_batch(fields: &mut Fields<'_>, max: usize, byte_limit: usize) -> Result<Vec<Mutation>> {
     let count = fields.usize("batch count")?;
-    if count == 0 || count > MAX_MUTATIONS {
-        return Err(Error::invalid("batch count must be 1..1024"));
+    if count == 0 || count > max {
+        return Err(Error::invalid(format!("batch count must be 1..{max}")));
     }
     let mut result = Vec::with_capacity(count);
     let mut bytes = 0;
@@ -116,8 +128,11 @@ fn parse_batch(fields: &mut Fields<'_>) -> Result<Vec<Mutation>> {
             value => Mutation::Put { key, value: decode_hex(value, MAX_VALUE_BYTES)? },
         };
         bytes += change.input_bytes();
-        if bytes > MAX_BATCH_BYTES {
-            return Err(Error::limit("batch exceeds 32 MiB"));
+        if bytes > byte_limit {
+            return Err(Error::limit(format!(
+                "batch exceeds its {} MiB limit",
+                byte_limit / (1024 * 1024)
+            )));
         }
         result.push(change);
     }
@@ -153,7 +168,19 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command> {
             Command::Commit(vec![Mutation::Put { key, value }])
         }
         "DELETE" => Command::Commit(vec![Mutation::Delete { key: fields.key()? }]),
-        "BATCH" => Command::Commit(parse_batch(&mut fields)?),
+        "BATCH" => Command::Commit(parse_batch(&mut fields, MAX_MUTATIONS, MAX_BATCH_BYTES)?),
+        "INGEST" => Command::Ingest(parse_batch(&mut fields, MAX_INGEST_MUTATIONS, MAX_INGEST_BYTES)?),
+        "INGEST-OPEN" => Command::IngestOpen,
+        "INGEST-ADD" => Command::IngestAdd {
+            token: fields.u64("bulk load token")?,
+            mutations: parse_batch(&mut fields, MAX_MUTATIONS, MAX_INGEST_BYTES)?,
+        },
+        "INGEST-COMMIT" => Command::IngestCommit {
+            token: fields.u64("bulk load token")?,
+        },
+        "INGEST-ABORT" => Command::IngestAbort {
+            token: fields.u64("bulk load token")?,
+        },
         "GET" => Command::Get { key: fields.key()?, request: fields.view()? },
         "MULTIGET" => parse_multi_get(&mut fields)?,
         "SCAN" => Command::Scan(ScanRequest {

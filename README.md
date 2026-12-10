@@ -37,6 +37,8 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 | `PING` | PID of the currently serving process |
 | `PUT key value`, `DELETE key` | Commit sequence |
 | `BATCH n key value ...` | One sequence for the whole batch. A value of `-` denotes a deletion |
+| `INGEST n key value ...` | One atomic bulk load for the whole batch; keys must be strictly ascending |
+| `INGEST-OPEN`, `INGEST-ADD token n key value ...`, `INGEST-COMMIT token`, `INGEST-ABORT token` | Stream one bulk load larger than one line in ascending chunks |
 | `GET key [view]` | `VALUE version bytes`, `DELETED version`, or `ABSENT` |
 | `MULTIGET n key... [view]` | One sequence and ordered results. Each result is `-`, `d:version`, or `v:version:bytes` |
 | `SCAN start end n [view]` | Live keys in byte order, inclusive start and exclusive end. Use `*` on either side for an open bound |
@@ -51,12 +53,15 @@ Send one ASCII command terminated by LF. Each command returns a single LF-termin
 
 A view is `latest` (default) or an active read token. Scan and multi-get return at most 16 MiB of decoded value bytes, plus bounded metadata. `SCAN` entries have the form `key:version:bytes`. `HISTORY` entries have the form `version:segment:offset:length:checksum` or `version:-`. `PLAN` segment entries have the form `id:physical:referenced:pinned:reclaimable:references:active`, in segment order.
 
+`ingest-file --socket PATH MANIFEST_PATH` streams one manifest as a single bulk load, sending it to the server in ascending chunks so a manifest larger than one protocol line can still commit atomically.
+
 `put-file --socket PATH KEY_HEX FILE` sends a local value file. `get-file --socket PATH KEY_HEX FILE [view] [--replace]` writes a confirmed value using a temporary file and atomic publication. `batch-file --socket PATH MANIFEST` accepts UTF-8 lines of `PUT KEY_HEX VALUE_PATH` or `DELETE KEY_HEX`. Paths resolve relative to the manifest, and blank lines and lines starting with `#` are ignored. Each manifest is one atomic commit.
 
 ## On-disk behavior
 
 - `values/*.vlog` stores physical payload frames owned by a key and logical version. Reads validate segment identity, reference offset, size, owner, version and frame checksum. Sealed files are never appended to.
 - `journal.wal` assigns each user commit or physical relocation a transaction ID. A commit syncs the affected values, syncs its journal frame, publishes its metadata, then replies. A dropped connection around sync leaves an uncertain client outcome. An incomplete trailing frame is removed on operational reopen. A complete frame with a bad checksum is rejected.
+- A bulk load (`INGEST`, `INGEST-ADD`/`INGEST-COMMIT`) stages its values first (in `staging/*.stage`), then appends them, syncs the value files, and journals the whole batch as one transaction at one sequence. Readers therefore see either every key or none of them. A load rejects keys that are not strictly ascending, a duplicate key, or a record that does not fit its limits, and leaves nothing behind. Begin time is the sequence `INGEST-OPEN` reports. If an ordinary write commits a newer version of any loaded key after the load began, `INGEST-COMMIT` fails with a conflict and discards the whole load; writes to other keys do not interfere. Values staged by a load interrupted before its journal frame are discarded on reopen (and the load is absent), while a load that reached the journal is replayed whole.
 - `index/*.sst` contains immutable sorted version runs. `index/CURRENT` records the ordered runs and the covered journal watermark. Reopen loads the runs, replays later frames and verifies the resulting references. Compaction retains current versions and any older versions selected by open snapshots. History is limited to retained versions.
 - Cleaning first publishes a compacted index. Segments with historical versions in that checkpoint remain pinned. For a selected segment, the store copies still-referenced records, syncs their new segment, commits the relocation, and then removes the old segment. Readers keep a guard from reference lookup through physical read. `CLEAN` reports actual file bytes removed and bytes moved. Durability is scoped to a single filesystem and the OS sync contract.
 

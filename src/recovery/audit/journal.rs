@@ -23,7 +23,7 @@ pub(super) fn inspect(
     let mut last_sequence = 0u64;
     let replay = journal.visit(WAL_HEADER_BYTES, 0, |entry, start, end| {
         let (sequence, records) = match &entry.operation {
-            Operation::Commit { sequence, changes } => {
+            Operation::Commit { sequence, changes } | Operation::BulkCommit { sequence, changes } => {
                 if last_sequence.checked_add(1) != Some(*sequence) {
                     return Err(Error::corrupt(format!("historical commit sequence at journal byte {start}")));
                 }
